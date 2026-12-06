@@ -1,41 +1,74 @@
 import { randomUUID } from "node:crypto";
 import type { PublicationEvidenceReader } from "./modules/listings/content-command.service.js";
 import { createPublicListingRouter } from "./modules/listings/public-listing.routes.js";
+import { createPublicSearchRouter } from "./modules/listings/public-search.routes.js";
 import { createContentCommandRouter } from "./modules/listings/content-command.routes.js";
 import express, { type ErrorRequestHandler } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import type { PrismaClient } from "@prisma/client";
 import { createAuthRouter } from "./modules/auth/auth.router-factory.js";
+import { createAccountRouter } from "./modules/accounts/account.routes.js";
+import { createArticleDraftRouter, createPublicArticleRouter } from "./modules/articles/article-draft.routes.js";
+import type { ArticleReleaseSource } from "./modules/articles/article-publication.service.js";
+import type { AccountOptions } from "./modules/accounts/account.service.js";
 import { createDraftRouter } from "./modules/listings/draft.routes.js";
 import { createDraftMediaRouter } from "./modules/media/draft-media.routes.js";
 import type { MediaDependencies } from "./modules/media/draft-media.service.js";
+import { attachWeb, type WebOptions } from "./web/web-app.js";
+import { requireStagingAccess } from "./web/staging-access.js";
+import type { PublicMapSourceSelection } from "./modules/listings/public-map.schema.js";
 
 /** One composition shared by runtime and integration tests; no database singleton here. */
-export function createApp(db: PrismaClient, media?: MediaDependencies, publicationEvidence?: PublicationEvidenceReader) {
+export function createApp(db: PrismaClient, media?: MediaDependencies, publicationEvidence?: PublicationEvidenceReader,
+  options: {
+    searchCursorSecret?: Buffer;
+    account?: AccountOptions;
+    web?: WebOptions;
+    publicMapSource?: PublicMapSourceSelection;
+    articleRelease?: ArticleReleaseSource;
+  } = {}) {
   const app = express();
   app.use(helmet());
   app.use((_req,res,next) => { res.setHeader("X-Request-Id",randomUUID()); next(); });
+  if (options.web?.stagingAccessPassword !== undefined) {
+    if (options.web.staging !== true) throw new Error("Staging access credentials require an explicit staging environment");
+    app.use(requireStagingAccess(options.web.stagingAccessPassword));
+  }
   app.use(cors({ origin: "http://localhost:5173" })); // Development origin; production deployment is not configured.
   app.use(express.json({ limit: "1mb" }));
+  if (options.web) attachWeb(app, db, options.web, publicationEvidence, options.searchCursorSecret, options.publicMapSource, options.articleRelease);
   app.get("/api/v1/health", (_req, res) => {
     res.status(200).json({ status: "ok", service: "taiwan-rental-api", timestamp: new Date().toISOString() });
   });
   app.get("/api/v1/readiness", async (_req,res) => {
     res.setHeader("Cache-Control","no-store");
     try {
+      await db.user.findFirst({ select: { accountState: true, accountRevision: true } });
       await db.listing.findFirst({select:{revision:true,publicId:true,publicationHistory:true}});
       await db.contentOperation.findFirst({select:{id:true}});
       await db.listingPreview.findFirst({select:{id:true,contextDigest:true,revision:true}});
       await db.city.findFirst({select:{publicationPolicy:true}});
       await db.listingPublication.findFirst({select:{revision:true}});
       await db.contentEvent.findFirst({select:{id:true}});
+      await db.articleDraft.findFirst({ select: { id: true, publicId: true, archiveReason: true } });
+      await db.articlePublication.findFirst({ select: { articleId: true, accountRevision: true } });
+      await db.accountLifecycleEvent.findFirst({ select: { affectedArticleIds: true } });
+      if (options.publicMapSource) await db.publicMapRelease.findFirst({ select: { authority: true, revision: true } });
+      if (media?.authorizeCapacity) {
+        await db.mediaUpload.findFirst({ select: { formalBytes: true } });
+        await db.mediaReplacement.findFirst({ select: { uploadId: true } });
+      }
       res.json({data:{database:"READY",schema:"READY",capabilities:{draftCommands:true,imageUpload:Boolean(media?.authorizeCapacity),publication:false}}});
     } catch { res.status(503).json({error:{code:"DEPENDENCIES_UNAVAILABLE",message:"必要資料庫或資料結構尚未就緒"}}); }
   });
+  app.use("/api/v1/listings", createPublicSearchRouter(db, publicationEvidence, options.searchCursorSecret, options.publicMapSource));
   app.use("/api/v1/listings", createPublicListingRouter(db,media,publicationEvidence));
+  app.use("/api/v1/articles", createPublicArticleRouter(db, options.articleRelease));
+  app.use("/api/v1/me", createArticleDraftRouter(db, options.articleRelease));
   app.use("/api/v1/me", createContentCommandRouter(db,publicationEvidence));
   app.use("/api/v1/auth", createAuthRouter(db));
+  app.use("/api/v1/account", createAccountRouter(db, options.account));
   app.use("/api/v1/drafts/:id/images", createDraftMediaRouter(db, media));
   app.use("/api/v1/drafts", createDraftRouter(db));
   app.use((_req, res) => res.status(404).json({ error: { code: "NOT_FOUND", message: "API endpoint not found" } }));

@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { ReservationOutcomeUnknownError, type PrivateImageStore, type ImageVariantName } from "./private-image-store.js";
+import { ReservationOutcomeUnknownError, StorageWriteOutcomeUnknownError, type PrivateImageStore, type ImageVariantName } from "./private-image-store.js";
 
 export class R2StoreError extends Error {
   constructor(public code: string) { super(code); }
@@ -51,7 +51,11 @@ export class R2ImageStore implements PrivateImageStore {
       await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: data,
         ContentMD5: createHash("md5").update(data).digest("base64"),
         ContentType: "image/webp", CacheControl: "private, no-store", Metadata: { reservation: reservation.nonce }, IfNoneMatch: "*" }));
-    } catch { throw new R2StoreError("R2_WRITE_FAILED"); }
+    } catch (error) {
+      const code = status(error);
+      if (code && code >= 400 && code < 500 && ![408, 409, 429].includes(code)) throw new R2StoreError("R2_WRITE_FAILED");
+      throw new StorageWriteOutcomeUnknownError("R2 image write outcome unknown");
+    }
   }
   async read(assetId: string, variant: ImageVariantName) {
     const key = this.key(assetId, variant);
@@ -65,12 +69,26 @@ export class R2ImageStore implements PrivateImageStore {
     const key = this.key(assetId, "reservation");
     const reservation = this.reservations.get(assetId);
     if (!reservation) throw new R2StoreError("RESERVATION_PROOF_UNAVAILABLE");
+    reservation.confirmed = false;
     try {
       const object = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
       if (object.Metadata?.reservation !== reservation.nonce) throw new R2StoreError("RESERVATION_OWNERSHIP_MISMATCH");
       reservation.confirmed = true; return "OWNED";
     } catch (error) {
-      if (status(error) === 404) { this.reservations.delete(assetId); return "ABSENT"; }
+      if (status(error) === 404) {
+        // The marker can be missing while a variant still needs recovery.
+        const absent = await Promise.all((["display", "thumbnail"] as const).map(async variant => {
+          try {
+            await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.key(assetId, variant) }));
+            return false;
+          } catch (variantError) {
+            return status(variantError) === 404;
+          }
+        }));
+        if (!absent.every(Boolean)) throw new R2StoreError("R2_RECONCILIATION_FAILED");
+        this.reservations.delete(assetId);
+        return "ABSENT";
+      }
       if (error instanceof R2StoreError) throw error;
       throw new R2StoreError("R2_RECONCILIATION_FAILED");
     }

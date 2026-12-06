@@ -1,5 +1,4 @@
-import { publicListingSchema } from "./content-contract.js";
-import { evidenceMatches } from "./publication-evidence.js";
+import { readGuardedPublicListing } from "./public-listing.service.js";
 import { Router, type RequestHandler } from "express";
 import type { PrismaClient } from "@prisma/client";
 import { z, ZodError } from "zod";
@@ -34,66 +33,10 @@ export function createPublicListingRouter(
     res.setHeader("Cache-Control", "no-store");
     next();
   });
-  async function guarded(publicId: string) {
-    return db.$transaction(async (tx) => {
-      const projection = await tx.listingPublication.findUnique({
-        where: { publicId },
-      });
-      const row = projection
-        ? await tx.listing.findFirst({
-            where: {
-              id: projection.listingId,
-              status: "PUBLISHED",
-              moderationStatus: "NONE",
-              publisher: { isActive: true },
-            },
-          })
-        : null;
-      if (!projection || !row || row.revision !== projection.revision)
-        throw new DraftError(404, "NOT_FOUND", "目前未提供此房源");
-      const validated = publicListingSchema.safeParse(projection.snapshot);
-      if (
-        !validated.success ||
-        validated.data.publicId !== publicId ||
-        validated.data.revision !== projection.revision ||
-        validated.data.images.some(
-          (image) =>
-            image.displayPath !==
-              `/api/v1/listings/${publicId}/images/${image.id}/display` ||
-            image.thumbnailPath !==
-              `/api/v1/listings/${publicId}/images/${image.id}/thumbnail`,
-        )
-      )
-        throw new DraftError(
-          503,
-          "PUBLIC_PROJECTION_INVALID",
-          "公開資料需重新核對",
-        );
-      const location = validated.data.cityCode;
-      const city =
-        typeof location === "string"
-          ? await tx.city.findUnique({
-              where: { code: location },
-              select: { publicationPolicy: true },
-            })
-          : null;
-      if (!city || !["OPEN", "STOP_NEW"].includes(city.publicationPolicy))
-        throw new DraftError(404, "NOT_FOUND", "目前未提供此地區房源");
-      const now = new Date(),
-        proof = await evidence?.(tx, row, now);
-      if (!evidenceMatches(proof ?? null, row, now))
-        throw new DraftError(
-          503,
-          "PUBLICATION_EVIDENCE_UNAVAILABLE",
-          "公開資格需重新核對",
-        );
-      return { ...projection, snapshot: validated.data };
-    });
-  }
   router.get(
     "/:publicId",
     endpoint(async (req, res) => {
-      const projection = await guarded(z.uuid().parse(req.params.publicId));
+      const projection = await readGuardedPublicListing(db, z.uuid().parse(req.params.publicId), evidence);
       res.json({ data: { listing: projection.snapshot } });
     }),
   );
@@ -103,7 +46,7 @@ export function createPublicListingRouter(
       const publicId = z.uuid().parse(req.params.publicId),
         mediaId = z.uuid().parse(req.params.mediaId),
         variant = z.enum(["display", "thumbnail"]).parse(req.params.variant);
-      const projection = await guarded(publicId);
+      const projection = await readGuardedPublicListing(db, publicId, evidence);
       if (!projection.snapshot.images.some((image) => image.id === mediaId))
         throw new DraftError(404, "NOT_FOUND", "目前未提供此圖片");
       if (!media)
@@ -126,7 +69,7 @@ export function createPublicListingRouter(
       } catch {
         throw new DraftError(503, "IMAGE_READ_FAILED", "圖片暫時無法讀取");
       }
-      const current = await guarded(publicId);
+      const current = await readGuardedPublicListing(db, publicId, evidence);
       if (current.revision !== projection.revision)
         throw new DraftError(
           409,

@@ -15,7 +15,9 @@ import { createSessionService } from "../src/modules/auth/session.service.js";
 import { createDraftMediaService, type RecoverableImageStore } from "../src/modules/media/draft-media.service.js";
 import { createDraftMediaRouter } from "../src/modules/media/draft-media.routes.js";
 import { configuredMedia } from "../src/modules/media/media-runtime.js";
-import type { ImageVariantName } from "../src/modules/media/private-image-store.js";
+import { createListingImageCapacityAuthorizer, readListingImageStorageUsage } from "../src/modules/media/listing-image-capacity.js";
+import { processImage } from "../src/modules/media/process-image.js";
+import { StorageWriteOutcomeUnknownError, type ImageVariantName } from "../src/modules/media/private-image-store.js";
 import { createApp } from "../src/app-factory.js";
 
 const root = mkdtempSync(join(tmpdir(), "rental-media-"));
@@ -174,7 +176,6 @@ test("capacity authorization runs under the account lock and counts uncleaned re
   await expect(capacity.upload(auth, d.id, png, true)).rejects.toThrow("test capacity exceeded");
   expect(await orm.mediaUpload.count({ where: { listingId: d.id } })).toBe(0);
   // Set exactly one image's measured size above current usage.
-  const { processImage } = await import("../src/modules/media/process-image.js");
   const processed = await processImage(png, deps.options);
   const jobs = await orm.mediaUpload.aggregate({ where: { ownerId: userId, state: { not: "DELETED" } }, _sum: { reservedBytes: true } });
   limit = (jobs._sum.reservedBytes ?? 0n) + BigInt(processed.display.bytes + processed.thumbnail.bytes);
@@ -229,4 +230,301 @@ test("actual application returns bounded parser errors instead of misreporting s
   await request(runtime).post("/api/v1/auth/register").set("Content-Type", "application/json").send("{").expect(400);
   const r = await request(runtime).post("/api/v1/auth/register").send({ payload: "x".repeat(1048576) }).expect(413);
   expect(r.body.error.code).toBe("PAYLOAD_TOO_LARGE"); expect(r.body).not.toHaveProperty("stack");
+});
+
+async function listingCapacityFixture(namespace?: string, temporaryCopies = 2n) {
+  const owner = await orm.user.create({ data: { email: `${randomUUID()}@example.test` } });
+  const sessions = createSessionService(orm, 3600);
+  const { token: bearer } = await sessions.create(owner.id);
+  const processed = await processImage(png, deps.options);
+  const bytes = BigInt(processed.display.bytes + processed.thumbnail.bytes);
+  const limit = { bytes };
+  const readEffectiveLimit = async () => limit.bytes;
+  const media = {
+    ...deps,
+    namespace: namespace ?? `listing-capacity-${owner.id}`,
+    authorizeCapacity: createListingImageCapacityAuthorizer(readEffectiveLimit),
+    readEffectiveLimit,
+    replacement: { temporaryLimitBytes: bytes * temporaryCopies },
+  };
+  const runtime = createApp(orm, media);
+  const createDraft = () => orm.listing.create({ data: { publisherId: owner.id } });
+  const usage = () => orm.$transaction((tx) => readListingImageStorageUsage(tx, owner.id));
+  const submit = (id: string, selectedApp = runtime) => request(selectedApp)
+    .post(`/api/v1/drafts/${id}/images`)
+    .set("Authorization", `Bearer ${bearer}`)
+    .set("If-Match", '"1"')
+    .set("Content-Type", "image/png")
+    .set("Idempotency-Key", randomUUID())
+    .set("X-Image-Rights-Confirmed", "true")
+    .send(png);
+  const replace = (listing: string, position: string, key: string, revision = 2, input = png) => request(runtime)
+    .post(`/api/v1/drafts/${listing}/images/${position}/replacement`)
+    .set("Authorization", `Bearer ${bearer}`)
+    .set("If-Match", `"${revision}"`)
+    .set("Content-Type", "image/png")
+    .set("Idempotency-Key", key)
+    .set("X-Image-Rights-Confirmed", "true")
+    .send(input);
+  const receipt = (listingId: string, key: string) => request(runtime)
+    .get(`/api/v1/drafts/${listingId}/images/replacements/${key}`)
+    .set("Authorization", `Bearer ${bearer}`);
+  return { media, runtime, bearer, bytes, limit, createDraft, usage, submit, replace, receipt };
+}
+
+test("listing image capacity serializes the last available bytes across drafts and storage namespaces", async () => {
+  const fixture = await listingCapacityFixture();
+  const first = await fixture.createDraft();
+  const second = await fixture.createDraft();
+  const previousNamespace = createApp(orm, { ...fixture.media, namespace: `${fixture.media.namespace}-previous` });
+  let releaseWrite = () => {};
+  const holdWrite = new Promise<void>((resolve) => { releaseWrite = resolve; });
+  afterWrite = () => holdWrite;
+  const inflight = fixture.submit(first.id, previousNamespace).then((response) => response);
+  try {
+    await expect.poll(() => orm.mediaUpload.count({ where: { listingId: first.id, state: "PENDING" } })).toBe(1);
+    const pending = await orm.mediaUpload.findFirstOrThrow({ where: { listingId: first.id } });
+    expect(pending.formalBytes).toBe(0n);
+    expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: 0n, reservedBytes: fixture.bytes, pendingCleanupBytes: 0n });
+    const blocked = await fixture.submit(second.id).expect(409);
+    expect(blocked.body.error.code).toBe("IMAGE_CAPACITY_EXCEEDED");
+    expect(await orm.mediaUpload.count({ where: { listingId: second.id } })).toBe(0);
+  } finally {
+    afterWrite = undefined;
+    releaseWrite();
+    await inflight;
+  }
+  expect((await inflight).status).toBe(201);
+  const attached = await orm.mediaUpload.findFirstOrThrow({ where: { listingId: first.id } });
+  expect(attached.formalBytes).toBe(fixture.bytes);
+  const blockedByUsed = await fixture.submit(second.id).expect(409);
+  expect(blockedByUsed.body.error.code).toBe("IMAGE_CAPACITY_EXCEEDED");
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: fixture.bytes, reservedBytes: 0n, pendingCleanupBytes: 0n });
+});
+
+test("listing image capacity counts formal cleanup until the store confirms deletion", async () => {
+  const fixture = await listingCapacityFixture();
+  const first = await fixture.createDraft();
+  const second = await fixture.createDraft();
+  const uploaded = await fixture.submit(first.id).expect(201);
+  const { id, assetId } = uploaded.body.data.images[0];
+  failDelete = true;
+  try {
+    const removed = await request(fixture.runtime).delete(`/api/v1/drafts/${first.id}/images/${id}`)
+      .set("Authorization", `Bearer ${fixture.bearer}`).set("If-Match", '"2"').expect(200);
+    expect(removed.body.data.cleanupPending).toBe(true);
+    expect(objects.has(assetId)).toBe(true);
+    expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: fixture.bytes, reservedBytes: 0n, pendingCleanupBytes: fixture.bytes });
+    const blocked = await fixture.submit(second.id).expect(409);
+    expect(blocked.body.error.code).toBe("IMAGE_CAPACITY_EXCEEDED");
+  } finally {
+    failDelete = false;
+  }
+  expect((await createDraftMediaService(orm, fixture.media).recoverExpired()).cleaned).toBe(1);
+  const deleted = await orm.mediaUpload.findUniqueOrThrow({ where: { id: assetId } });
+  expect(deleted).toMatchObject({ state: "DELETED", formalBytes: fixture.bytes });
+  expect(objects.has(assetId)).toBe(false);
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: 0n, reservedBytes: 0n, pendingCleanupBytes: 0n });
+  await fixture.submit(second.id).expect(201);
+});
+
+test("a newer image capacity limit is checked before attaching and failed uploads never become formal assets", async () => {
+  const fixture = await listingCapacityFixture();
+  const first = await fixture.createDraft();
+  const second = await fixture.createDraft();
+  afterWrite = async () => { fixture.limit.bytes = fixture.bytes - 1n; };
+  failDelete = true;
+  try {
+    const rejected = await fixture.submit(first.id).expect(409);
+    expect(rejected.body.error.code).toBe("IMAGE_CAPACITY_EXCEEDED");
+    const job = await orm.mediaUpload.findFirstOrThrow({ where: { listingId: first.id } });
+    expect(job.state).toBe("CLEANUP");
+    expect(objects.has(job.id)).toBe(true);
+    expect(await orm.listingMedia.count({ where: { listingId: first.id } })).toBe(0);
+    expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: 0n, reservedBytes: 0n, pendingCleanupBytes: 0n });
+  } finally {
+    afterWrite = undefined;
+    failDelete = false;
+  }
+  fixture.limit.bytes = fixture.bytes;
+  await fixture.submit(second.id).expect(201);
+});
+
+test("legacy image references without trusted provenance make usage unknown but stay editable", async () => {
+  const fixture = await listingCapacityFixture();
+  const listing = await fixture.createDraft();
+  const legacy = await orm.listingMedia.create({ data: { listingId: listing.id, url: "legacy:test" } });
+
+  expect(await fixture.usage()).toEqual({ status: "UNKNOWN" });
+  const blocked = await fixture.submit(listing.id).expect(503);
+  expect(blocked.body.error.code).toBe("IMAGE_CAPACITY_UNAVAILABLE");
+  expect(await orm.mediaUpload.count({ where: { listingId: listing.id } })).toBe(0);
+
+  await request(fixture.runtime).delete(`/api/v1/drafts/${listing.id}/images/${legacy.id}`)
+    .set("Authorization", `Bearer ${fixture.bearer}`).set("If-Match", '"1"').expect(200);
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: 0n, reservedBytes: 0n, pendingCleanupBytes: 0n });
+});
+
+test("same-owner references count once, while an unproven cross-owner reference makes capacity unknown", async () => {
+  const uploader = await listingCapacityFixture();
+  const recipient = await listingCapacityFixture();
+  const original = await uploader.createDraft();
+  const duplicate = await uploader.createDraft();
+  const foreign = await recipient.createDraft();
+  const uploaded = await uploader.submit(original.id).expect(201);
+  const { assetId } = uploaded.body.data.images[0];
+  await request(uploader.runtime).post(`/api/v1/me/listings/${original.id}/transitions`)
+    .set("Authorization", `Bearer ${uploader.bearer}`)
+    .set("Idempotency-Key", randomUUID())
+    .send({ expectedRevision: 2, action: "trash", confirmed: true }).expect(200);
+  const retained = { status: "KNOWN", usedBytes: uploader.bytes, reservedBytes: 0n, pendingCleanupBytes: 0n };
+  expect(await uploader.usage()).toEqual(retained);
+  await orm.listingMedia.create({ data: { listingId: duplicate.id, assetId, url: `private:${assetId}/display` } });
+  expect(await uploader.usage()).toEqual(retained);
+
+  await orm.listingMedia.create({ data: { listingId: foreign.id, assetId, url: `private:${assetId}/display` } });
+  expect(await uploader.usage()).toEqual({ status: "UNKNOWN" });
+  expect(await recipient.usage()).toEqual({ status: "UNKNOWN" });
+  const blocked = await recipient.submit(foreign.id).expect(503);
+  expect(blocked.body.error.code).toBe("IMAGE_CAPACITY_UNAVAILABLE");
+});
+
+test("full-capacity replacement holds the old charge and settles once after remote cleanup", async () => {
+  const fixture = await listingCapacityFixture();
+  const listing = await fixture.createDraft();
+  const other = await fixture.createDraft();
+  const original = (await fixture.submit(listing.id).expect(201)).body.data.images[0];
+  await request(fixture.runtime).put(`/api/v1/drafts/${listing.id}/images/${original.id}/cover`)
+    .set("Authorization", `Bearer ${fixture.bearer}`).set("If-Match", '"2"').send({}).expect(200);
+
+  const key = randomUUID();
+  const response = await fixture.replace(listing.id, original.id, key, 3).expect(200);
+  expect(response.body.data).toEqual({ requestKey: key, state: "AWAITING_CLEANUP" });
+  const position = await orm.listingMedia.findUniqueOrThrow({ where: { id: original.id } });
+  expect(position).toMatchObject({ isCover: true, sortOrder: original.sortOrder });
+  expect(position.assetId).not.toBe(original.assetId);
+  const newId = position.assetId!;
+  expect(await orm.mediaUpload.findUniqueOrThrow({ where: { id: newId } })).toMatchObject({ formalBytes: 0n, state: "ATTACHED" });
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: fixture.bytes, reservedBytes: 0n, pendingCleanupBytes: fixture.bytes });
+  const totals = await request(fixture.runtime).get(`/api/v1/drafts/${listing.id}/images/capacity`)
+    .set("Authorization", `Bearer ${fixture.bearer}`).expect(200);
+  expect(totals.body.data).toMatchObject({ scope: "LISTING_IMAGES", limitBytes: fixture.bytes.toString(),
+    usedBytes: fixture.bytes.toString(), pendingCleanupBytes: fixture.bytes.toString(), warning: true, full: true });
+  await fixture.submit(other.id).expect(409);
+  expect((await fixture.replace(listing.id, original.id, randomUUID(), 4).expect(409)).body.error.code).toBe("IMAGE_REPLACEMENT_PENDING");
+  expect((await fixture.replace(listing.id, original.id, key, 3).expect(200)).body.data.state).toBe("AWAITING_CLEANUP");
+
+  const service = createDraftMediaService(orm, fixture.media);
+  const page = { afterId: null, limit: 10, signal: new AbortController().signal };
+  failDelete = true;
+  try {
+    expect(await service.recoverCleanupPage(page)).toMatchObject({ examined: 1, cleaned: 0 });
+    expect(objects.has(original.assetId)).toBe(true);
+  } finally { failDelete = false; }
+  expect(await service.recoverCleanupPage(page)).toMatchObject({ cleaned: 1 });
+  expect(await service.recoverCleanupPage(page)).toMatchObject({ examined: 0, cleaned: 0 });
+  expect((await fixture.receipt(listing.id, key).expect(200)).body.data.state).toBe("COMPLETE");
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: fixture.bytes, reservedBytes: 0n, pendingCleanupBytes: 0n });
+  expect(objects.has(original.assetId)).toBe(false);
+  expect(objects.has(newId)).toBe(true);
+});
+
+test("replacement does not credit a shared image and preserves it when upload fails", async () => {
+  const fixture = await listingCapacityFixture();
+  const listing = await fixture.createDraft();
+  const other = await fixture.createDraft();
+  const original = (await fixture.submit(listing.id).expect(201)).body.data.images[0];
+  await orm.listingMedia.create({ data: { listingId: other.id, assetId: original.assetId, url: "private:test" } });
+  const preview = await request(fixture.runtime).get(`/api/v1/drafts/${listing.id}/images/${original.id}/replacement`)
+    .set("Authorization", `Bearer ${fixture.bearer}`).expect(200);
+  expect(preview.body.data).toEqual({ revision: 2, referencedElsewhere: true, estimatedReclaimableBytes: "0" });
+  expect((await fixture.replace(listing.id, original.id, randomUUID()).expect(409)).body.error.code).toBe("IMAGE_CAPACITY_EXCEEDED");
+  fixture.limit.bytes *= 2n;
+  failWrite = true;
+  try { await fixture.replace(listing.id, original.id, randomUUID()).expect(503); }
+  finally { failWrite = false; }
+  expect((await orm.listingMedia.findUniqueOrThrow({ where: { id: original.id } })).assetId).toBe(original.assetId);
+  expect(objects.has(original.assetId)).toBe(true);
+  expect((await fixture.replace(listing.id, original.id, randomUUID()).expect(200)).body.data.state).toBe("COMPLETE");
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: fixture.bytes * 2n, reservedBytes: 0n, pendingCleanupBytes: 0n });
+});
+
+test("a draft changed during replacement keeps the old image and records a single failed operation", async () => {
+  const fixture = await listingCapacityFixture();
+  const listing = await fixture.createDraft();
+  const original = (await fixture.submit(listing.id).expect(201)).body.data.images[0];
+  const key = randomUUID();
+  afterWrite = async () => {
+    await orm.listing.update({ where: { id: listing.id }, data: { revision: { increment: 1 } } });
+  };
+  try {
+    expect((await fixture.replace(listing.id, original.id, key).expect(409)).body.error.code).toBe("REVISION_CONFLICT");
+  } finally { afterWrite = undefined; }
+  expect((await fixture.receipt(listing.id, key).expect(200)).body.data.state).toBe("FAILED");
+  expect((await fixture.replace(listing.id, original.id, key).expect(200)).body.data.state).toBe("FAILED");
+  expect((await orm.listingMedia.findUniqueOrThrow({ where: { id: original.id } })).assetId).toBe(original.assetId);
+  expect(await orm.mediaReplacement.count({ where: { mediaId: original.id } })).toBe(1);
+});
+
+test("replacement cleanup never revives a new image removed before settlement", async () => {
+  const fixture = await listingCapacityFixture();
+  const listing = await fixture.createDraft();
+  const previous = (await fixture.submit(listing.id).expect(201)).body.data.images[0];
+  fixture.limit.bytes -= 1n; // A non-increasing replacement remains allowed after a downgrade.
+  const key = randomUUID();
+  await fixture.replace(listing.id, previous.id, key).expect(200);
+  const position = await orm.listingMedia.findUniqueOrThrow({ where: { id: previous.id } });
+  await request(fixture.runtime).delete(`/api/v1/drafts/${listing.id}/images/${previous.id}`)
+    .set("Authorization", `Bearer ${fixture.bearer}`).set("If-Match", '"3"').expect(200);
+  const svc = createDraftMediaService(orm, fixture.media);
+  expect(await svc.recoverCleanupPage({ afterId: null, limit: 10, signal: new AbortController().signal })).toMatchObject({ cleaned: 1 });
+  expect(await fixture.usage()).toEqual({ status: "KNOWN", usedBytes: 0n, reservedBytes: 0n, pendingCleanupBytes: 0n });
+  expect(await orm.listingMedia.count({ where: { listingId: listing.id } })).toBe(0);
+  expect(await orm.mediaUpload.findUniqueOrThrow({ where: { id: position.assetId! } })).toMatchObject({ state: "DELETED", formalBytes: 0n });
+});
+
+test("replacement staging capacity is shared by accounts in the same storage namespace", async () => {
+  const namespace = `shared-temp-namespace-${randomUUID()}`;
+  const first = await listingCapacityFixture(namespace, 1n);
+  const second = await listingCapacityFixture(namespace, 1n);
+  const firstDraft = await first.createDraft(), secondDraft = await second.createDraft();
+  const firstPosition = (await first.submit(firstDraft.id).expect(201)).body.data.images[0];
+  const secondPosition = (await second.submit(secondDraft.id).expect(201)).body.data.images[0];
+  const firstKey = randomUUID(), secondKey = randomUUID();
+  let release = () => {};
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  afterWrite = () => hold;
+  const inflight = first.replace(firstDraft.id, firstPosition.id, firstKey).then(response => response);
+  try {
+    await expect.poll(() => orm.mediaReplacement.count({ where: { mediaId: firstPosition.id, state: "PREPARING" } })).toBe(1);
+    const blocked = await second.replace(secondDraft.id, secondPosition.id, secondKey).expect(503);
+    expect(blocked.body.error.code).toBe("IMAGE_REPLACEMENT_TEMP_FULL");
+    expect(await orm.mediaReplacement.count({ where: { mediaId: secondPosition.id } })).toBe(0);
+  } finally {
+    afterWrite = undefined;
+    release();
+    await inflight;
+  }
+  expect((await inflight).body.data.state).toBe("AWAITING_CLEANUP");
+  await second.replace(secondDraft.id, secondPosition.id, secondKey).expect(503);
+  const svc = createDraftMediaService(orm, first.media);
+  expect(await svc.recoverCleanupPage({ afterId: null, limit: 10, signal: new AbortController().signal })).toMatchObject({ cleaned: 1 });
+  await second.replace(secondDraft.id, secondPosition.id, secondKey).expect(200);
+});
+
+test("ambiguous replacement writes hold the operation for review without touching the old image", async () => {
+  const fixture = await listingCapacityFixture();
+  const listing = await fixture.createDraft();
+  const previous = (await fixture.submit(listing.id).expect(201)).body.data.images[0];
+  const key = randomUUID();
+  afterWrite = async () => { throw new StorageWriteOutcomeUnknownError("fake provider timeout"); };
+  try { expect((await fixture.replace(listing.id, previous.id, key).expect(503)).body.error.code).toBe("UPLOAD_OUTCOME_UNKNOWN"); }
+  finally { afterWrite = undefined; }
+  const svc = createDraftMediaService(orm, fixture.media);
+  expect(await svc.recoverCleanupPage({ afterId: null, limit: 10, signal: new AbortController().signal })).toMatchObject({ examined: 0 });
+  expect((await fixture.receipt(listing.id, key).expect(200)).body.data.state).toBe("PREPARING");
+  expect((await orm.listingMedia.findUniqueOrThrow({ where: { id: previous.id } })).assetId).toBe(previous.assetId);
+  expect(await orm.mediaUpload.findUniqueOrThrow({ where: { ownerId_requestKey: {
+    ownerId: (await orm.listing.findUniqueOrThrow({ where: { id: listing.id } })).publisherId, requestKey: key,
+  } } })).toMatchObject({ state: "PENDING", formalBytes: 0n });
 });

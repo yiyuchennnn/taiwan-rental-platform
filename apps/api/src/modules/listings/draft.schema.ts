@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { textField, decimalWithin, rentalTypes, buildingTypes, floorNumber, status3, permission3,
-  phoneSchema, lineSchema, freeText, feeFrequency, utilityChargeSchema, equipmentItemSchema, feeItemSchema, uniqueArray } from "./input-rules.js";
+  phoneSchema, lineSchema, freeText, feeFrequency, utilityChargeSchema, equipmentItemSchema, feeItemSchema, currentFeeItemsSchema, uniqueArray } from "./input-rules.js";
 import { draftAddressPatchSchema } from "./draft-address.js";
 
 const count = z.number().int().min(0).max(100).nullable();
@@ -54,3 +54,8 @@ export const draftPatchSchema = z.object({
   equipmentItems: uniqueArray(equipmentItemSchema, "code", 9),
   feeItems: z.array(feeItemSchema),
 }).partial().strict();
+
+export const draftWritePatchSchema = draftPatchSchema.extend({
+  serviceFeeDescription: z.null().optional().describe("清除歷史服務費文字時傳 null，正式服務費使用 feeItems"),
+  feeItems: currentFeeItemsSchema.optional(),
+});

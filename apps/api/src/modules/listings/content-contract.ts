@@ -1,6 +1,16 @@
 import { z } from "zod";
-import { draftPatchSchema } from "./draft.schema.js";
+import { feeSummary, publicListingSchema } from "./public-listing.schema.js";
+export { publicListingSchema } from "./public-listing.schema.js";
+import { draftPatchSchema, draftWritePatchSchema } from "./draft.schema.js";
 import { registerSchema, loginSchema } from "../auth/auth.schema.js";
+import { publicSearchQuerySchema, publicSearchResponseSchema } from "./public-search.schema.js";
+import { publicMapQuerySchema, publicMapResponseSchema } from "./public-map.schema.js";
+import { pauseAccountSchema, recoveryStatusSchema, resumeAccountSchema } from "../accounts/account.schema.js";
+import {
+  articleDraftDtoSchema, articleDraftListSchema, articleDraftOperationReceiptSchema, articleDraftPreviewSchema,
+  createArticleDraftSchema, previewArticleDraftSchema, publicArticleListSchema, publicArticleQuerySchema,
+  publicArticleSchema, publishArticleSchema, saveArticleDraftSchema, transitionArticleSchema,
+} from "../articles/article-draft.schema.js";
 import {
   createContentSchema,
   saveContentSchema,
@@ -8,7 +18,7 @@ import {
   publishContentSchema,
   transitionContentSchema,
 } from "./content-command.schema.js";
-export const contractVersion = "2026-11-12";
+export const contractVersion = "2026-12-05";
 export const operationReceiptSchema = z
   .object({
     id: z.uuid(),
@@ -18,30 +28,6 @@ export const operationReceiptSchema = z
     currentRevision: z.number().int().positive(),
     resultStatus: z.string(),
     safeNextAction: z.literal("RELOAD_CONTENT"),
-  })
-  .strict();
-const feeSummary = z
-  .object({
-    rent: z.number().int(),
-    fixedMonthlyTotal: z.number().int().nullable(),
-    approximate: z.boolean(),
-    usageCharges: z.array(z.string()),
-    optionalFeeIndexes: z.array(z.number().int()),
-    oneTimeFees: z.array(
-      z
-        .object({
-          index: z.number().int(),
-          amount: z.number().nullable(),
-          paymentTiming: z.string().nullable(),
-          payee: z.string().nullable(),
-        })
-        .strict(),
-    ),
-    oneTimeUtilities: z.array(
-      z.object({ kind: z.string(), amount: z.number() }).strict(),
-    ),
-    depositAmount: z.number().nullable(),
-    guaranteedMoveInTotal: z.null(),
   })
   .strict();
 const localValidation = z
@@ -58,35 +44,6 @@ const localValidation = z
     ),
     outstandingChecks: z.array(z.string()),
     feeSummary: feeSummary.nullable(),
-  })
-  .strict();
-export const publicListingSchema = z
-  .object({
-    publicationHistory: z.enum(["KNOWN", "UNKNOWN"]),
-    firstPublishedAt: z.string().nullable(),
-    publicId: z.uuid(),
-    revision: z.number().int(),
-    title: z.string(),
-    description: z.string(),
-    rentalType: z.string(),
-    buildingType: z.string(),
-    rent: z.number().int(),
-    feeSummary: feeSummary.nullable(),
-    contactName: z.string(),
-    contactPhone: z.string().nullable(),
-    contactLine: z.string().nullable(),
-    cityCode: z.string(),
-    districtCode: z.string(),
-    images: z.array(
-      z
-        .object({
-          id: z.uuid(),
-          isCover: z.boolean(),
-          displayPath: z.string(),
-          thumbnailPath: z.string(),
-        })
-        .strict(),
-    ),
   })
   .strict();
 const operationResponse = z
@@ -113,16 +70,17 @@ const error = z
       .strict(),
   })
   .strict();
-const raw = (schema: z.ZodType) => {
+const raw = (schema: z.ZodType, io: "input" | "output" = "output") => {
   const { $schema, ...rest } = z.toJSONSchema(schema, {
     unrepresentable: "any",
+    io,
   });
   return rest;
 };
 export function contentOpenApi() {
   const paths: Record<string, Record<string, unknown>> = {};
   const schemas: Record<string, unknown> = {
-    DraftPatch: raw(draftPatchSchema),
+    DraftPatch: raw(draftWritePatchSchema),
     CreateListing: raw(createContentSchema),
     SaveListing: raw(saveContentSchema),
     PreviewListing: raw(previewContentSchema),
@@ -133,6 +91,22 @@ export function contentOpenApi() {
     OperationReceipt: raw(operationReceiptSchema),
     OperationResponse: raw(operationResponse),
     Error: raw(error),
+    PublicSearchResponse: raw(publicSearchResponseSchema),
+    PublicMapResponse: raw(publicMapResponseSchema),
+    PauseAccount: raw(pauseAccountSchema, "input"),
+    AccountRecoveryStatus: raw(recoveryStatusSchema, "input"),
+    ResumeAccount: raw(resumeAccountSchema, "input"),
+    CreateArticleDraft: raw(createArticleDraftSchema, "input"),
+    SaveArticleDraft: raw(saveArticleDraftSchema, "input"),
+    TransitionArticle: raw(transitionArticleSchema, "input"),
+    PublishArticle: raw(publishArticleSchema, "input"),
+    PreviewArticleDraft: raw(previewArticleDraftSchema, "input"),
+    ArticleDraftResponse: raw(z.object({ data: z.object({ article: articleDraftDtoSchema }).strict() }).strict()),
+    ArticleDraftPreviewResponse: raw(z.object({ data: z.object({ preview: articleDraftPreviewSchema }).strict() }).strict()),
+    ArticleDraftListResponse: raw(z.object({ data: articleDraftListSchema }).strict()),
+    ArticleOperationResponse: raw(z.object({ data: z.object({ operation: articleDraftOperationReceiptSchema }).strict() }).strict()),
+    PublicArticleResponse: raw(z.object({ data: z.object({ article: publicArticleSchema }).strict() }).strict()),
+    PublicArticleListResponse: raw(z.object({ data: publicArticleListSchema }).strict()),
     PublicListingResponse: raw(
       z
         .object({ data: z.object({ listing: publicListingSchema }).strict() })
@@ -148,6 +122,8 @@ export function contentOpenApi() {
                   id: z.uuid(),
                   revision: z.number().int(),
                   validation: localValidation,
+                  publicationEvidenceStatus: z.enum(["AVAILABLE", "UNAVAILABLE"]).optional()
+                    .describe("Availability of trusted evidence for this preview. The publish command still rechecks it and all other release conditions."),
                   confirmationRequired: z.literal(true),
                 })
                 .strict(),
@@ -287,6 +263,21 @@ export function contentOpenApi() {
       })
       .strict(),
   );
+  schemas.ImageReplacementResponse = raw(z.object({
+    data: z.object({
+      requestKey: z.uuidv4(),
+      state: z.enum(["PREPARING", "AWAITING_CLEANUP", "COMPLETE", "FAILED"]),
+    }).strict(),
+  }).strict());
+  const bytes = z.string().regex(/^\d+$/);
+  schemas.ImageReplacementPreviewResponse = raw(z.object({ data: z.object({
+    revision: z.number().int().positive(), referencedElsewhere: z.boolean(), estimatedReclaimableBytes: bytes,
+  }).strict() }).strict());
+  schemas.ListingImageCapacityResponse = raw(z.object({
+    data: z.object({ scope: z.literal("LISTING_IMAGES"), limitBytes: bytes, usedBytes: bytes,
+      reservedBytes: bytes, pendingCleanupBytes: bytes, warning: z.boolean(), full: z.boolean(),
+    }).strict(),
+  }).strict());
   schemas.ImageOrder = raw(
     z
       .object({
@@ -518,6 +509,50 @@ export function contentOpenApi() {
     "Get own minimal durable operation receipt",
     { response: "OperationResponse" },
   );
+  add("/listings", "get", "Search guarded public listing projections", { private: false, response: "PublicSearchResponse" });
+  const { properties = {} } = z.toJSONSchema(publicSearchQuerySchema, { io: "input", unrepresentable: "any" });
+  (paths["/listings"]!.get as { parameters: unknown[] }).parameters.push(
+    ...Object.entries(properties).map(([name, schema]) => ({ name, in: "query", required: false, schema })),
+  );
+  add("/listings/map", "get", "Find approved approximate public areas in the requested window. Unavailable source returns 503.", { private: false, response: "PublicMapResponse" });
+  const mapQuery = z.toJSONSchema(publicMapQuerySchema, { io: "input", unrepresentable: "any" });
+  (paths["/listings/map"]!.get as { parameters: unknown[] }).parameters.push(
+    ...Object.entries(mapQuery.properties ?? {}).map(([name, schema]) => ({ name, in: "query", required: name === "bbox", schema })),
+  );
+  add("/account", "get", "Current account state and configured maintenance capabilities");
+  add("/account/pause/preview", "post", "Review public listing, recovery and current renewal effects before confirming voluntary pause");
+  add("/account/pause", "post", "Confirm voluntary pause and revoke sessions. Renewal authorization is unchanged", { request: "PauseAccount", key: true });
+  add("/account/recovery/status", "post", "Verify current credentials and query private recovery status", { request: "AccountRecoveryStatus", private: false });
+  add("/account/resume", "post", "Resume only a proven voluntary pause. Sign-in remains separate", { request: "ResumeAccount", private: false, key: true });
+  for (const path of ["/account/pause/preview", "/account/pause", "/account/recovery/status", "/account/resume"]) {
+    const operation = paths[path]!.post as { responses: Record<string, unknown> };
+    operation.responses["401"] = response("Current session or credentials required", "Error");
+    operation.responses["429"] = response("Temporarily rate limited", "Error");
+  }
+  add("/me/articles", "get", "List own articles by lifecycle status", { response: "ArticleDraftListResponse" });
+  (paths["/me/articles"]!.get as { parameters: unknown[] }).parameters.push(
+    { in: "query", name: "status", schema: { type: "string", enum: ["DRAFT", "PUBLISHED", "ARCHIVED", "TRASHED"], default: "DRAFT" } },
+    { in: "query", name: "cursor", schema: { type: "string", format: "uuid" } },
+    { in: "query", name: "limit", schema: { type: "integer", minimum: 1, maximum: 50, default: 20 } },
+  );
+  add("/me/articles", "post", "Create one private plain-text article draft within current entitlements", { request: "CreateArticleDraft", key: true, response: "ArticleOperationResponse", status: 201 });
+  add("/me/articles/{id}", "get", "Read one own private article draft", { response: "ArticleDraftResponse" });
+  add("/me/articles/{id}/work-version", "patch", "Save article text using current revision", { request: "SaveArticleDraft", key: true, response: "ArticleOperationResponse" });
+  add("/me/articles/{id}/preview", "post", "Preview current private article text and publication blockers", { request: "PreviewArticleDraft", response: "ArticleDraftPreviewResponse" });
+  add("/me/articles/{id}/publish", "post", "Publish only the current confirmed article revision and approved cover", { request: "PublishArticle", key: true, response: "ArticleOperationResponse" });
+  add("/me/articles/{id}/transitions", "post", "Archive, return to draft, trash or restore an own article after confirmation", { request: "TransitionArticle", key: true, response: "ArticleOperationResponse" });
+  add("/me/articles/{id}/cover", "get", "Read only the approved cover for the requested own revision", { binary: true });
+  (paths["/me/articles/{id}/cover"]!.get as { parameters: unknown[] }).parameters.push({
+    name: "revision", in: "query", required: true, schema: { type: "integer", minimum: 1 },
+  });
+  add("/me/article-operations/{id}", "get", "Read own safe article operation receipt", { response: "ArticleOperationResponse" });
+  add("/articles", "get", "List guarded public article summaries", { private: false, response: "PublicArticleListResponse" });
+  (paths["/articles"]!.get as { parameters: unknown[] }).parameters.push(
+    ...Object.entries(z.toJSONSchema(publicArticleQuerySchema, { io: "input", unrepresentable: "any" }).properties ?? {})
+      .map(([name, schema]) => ({ name, in: "query", required: false, schema })),
+  );
+  add("/articles/{id}", "get", "Read a current guarded public article", { private: false, response: "PublicArticleResponse" });
+  add("/articles/{id}/cover", "get", "Read the approved cover of a current public article", { private: false, binary: true });
   add(
     "/listings/{publicId}",
     "get",
@@ -614,6 +649,16 @@ export function contentOpenApi() {
     "Read own private WebP",
     { binary: true },
   );
+  const replacePath = "/drafts/{id}/images/{mediaId}/replacement";
+  add(replacePath, "get", "Review current version and shared usage before confirming a replacement", { response: "ImageReplacementPreviewResponse" });
+  add(replacePath, "post", "Replace one draft image in place. Query the request key for the current outcome", { key: true, response: "ImageReplacementResponse" });
+  const replaceOperation = paths[replacePath]!.post as { requestBody: unknown; parameters: unknown[]; responses: Record<string, unknown> };
+  replaceOperation.requestBody = (paths["/drafts/{id}/images"]!.post as { requestBody: unknown }).requestBody;
+  replaceOperation.parameters.push({ in: "header", name: "X-Image-Rights-Confirmed", required: true, schema: { type: "string", const: "true" } });
+  replaceOperation.responses["413"] = response("Image bytes exceed input limit", "Error");
+  replaceOperation.responses["415"] = response("Unsupported image or encoding", "Error");
+  add("/drafts/{id}/images/replacements/{requestKey}", "get", "Read own replacement receipt", { response: "ImageReplacementResponse" });
+  add("/drafts/{id}/images/capacity", "get", "Own listing-image use, limit and pending cleanup in exact byte strings", { response: "ListingImageCapacityResponse" });
   for (const [path, operations] of Object.entries(paths))
     for (const [method, operation] of Object.entries(operations)) {
       if (
@@ -638,7 +683,7 @@ export function contentOpenApi() {
       title: "Taiwan Rental API — implemented content contract",
       version: contractVersion,
       description:
-        "Current implementation only. External verification/payment/GB/retention/worker and UI acceptance remain incomplete. The legacy POST/PATCH /drafts writes return USE_VERSIONED_CONTENT_COMMAND in actual app. Additional product families remain planned, not available.",
+        "Current implementation only. External verification, payment, approved capacities, deployed worker acceptance and UI acceptance remain incomplete. The legacy POST/PATCH /drafts writes return USE_VERSIONED_CONTENT_COMMAND. Account changes and image replacement depend on trusted runtime sources.",
     },
     "x-semantic-validation":
       "Visible grapheme lengths, Decimal precision, cross-field rules, eligibility and state are enforced by runtime Zod/services, not fully representable in JSON Schema.",

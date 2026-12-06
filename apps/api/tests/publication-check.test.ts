@@ -12,7 +12,7 @@ const candidate = () => ({
   carParkingStatus:'NO',motorcycleParkingStatus:'UNKNOWN',moderationStatus:'NONE',
   equipmentItems:equipmentCodes.map(code=>({code,status:'UNKNOWN'})),
   utilityCharges:['WATER','ELECTRICITY','GAS','INTERNET'].map(kind=>({kind,mode:'INCLUDED'})),
-  feeItems:[{kind:'MANAGEMENT',label:'管理費',mode:'NONE',required:true}],
+  feeItems:[{kind:'MANAGEMENT',label:'管理費',mode:'NONE',required:true},{kind:'SERVICE',label:'服務費',mode:'NONE',required:true}],
   media:Array.from({length:3},(_,i)=>({isCover:i===0,asset:{displayUrl:'private/display',thumbnailUrl:'private/thumb',gpsRemovedAt:new Date()}})),
 });
 const codes = (v: Record<string,unknown>) => checkConfirmedPublicationRules(v).issues.map(i=>i.code);
@@ -68,4 +68,14 @@ test('platform restrictions and unprocessed assets block local checks',()=>{
 test('parking status, mandatory fee and optional choice cannot contradict',()=>{
  expect(codes({...candidate(),carParkingStatus:'YES'})).toContain('PARKING_DETAILS_REQUIRED');
  expect(codes({...candidate(),feeItems:[...candidate().feeItems,{kind:'CAR_PARKING',label:'車位',mode:'FIXED',amount:2000,frequency:'MONTHLY',required:true}]})).toContain('PARKING_FEE_CONFLICT');
+});
+
+test('publication requires a single explicit service fee choice irrespective of publisher identity', () => {
+  const v = candidate(), management = v.feeItems[0]!, free = v.feeItems[1]!;
+  expect(codes({ ...v, feeItems: [management] })).toContain('SERVICE_FEE_SELECTION_REQUIRED');
+  expect(codes({ ...v, feeItems: [management, free, free] })).toContain('SERVICE_FEE_SELECTION_REQUIRED');
+  const half = { ...free, mode: 'PERCENT', percentage: 50, frequency: 'ONCE' };
+  expect(codes({ ...v, feeItems: [management, half] })).toContain('SERVICE_PAYMENT_DETAILS_REQUIRED');
+  expect(codes({ ...v, feeItems: [management, { ...half, required: false }] })).toContain('SERVICE_FEE_CONFIRMATION_REQUIRED');
+  expect(codes({ ...v, feeItems: [management, { ...half, percentage: 49.99 }] })).toContain('SERVICE_FEE_CONFIRMATION_REQUIRED');
 });

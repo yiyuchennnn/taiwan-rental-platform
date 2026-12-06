@@ -4,7 +4,8 @@ import { join } from "node:path";
 
 export type ImageVariantName = "display" | "thumbnail";
 // Cloud adapters must distinguish an ambiguous reservation from a known rejection.
-export class ReservationOutcomeUnknownError extends Error {}
+export class StorageWriteOutcomeUnknownError extends Error {}
+export class ReservationOutcomeUnknownError extends StorageWriteOutcomeUnknownError {}
 export interface PrivateImageStore {
   reserve(assetId: string): Promise<void>;
   put(assetId: string, variant: ImageVariantName, data: Buffer): Promise<void>;

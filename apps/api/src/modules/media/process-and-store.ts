@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { processImage, ImageProcessingError, type ImageProcessingOptions } from "./process-image.js";
-import { ReservationOutcomeUnknownError, type PrivateImageStore } from "./private-image-store.js";
+import { StorageWriteOutcomeUnknownError, type PrivateImageStore } from "./private-image-store.js";
 
 export class ImageStorageError extends Error {
   constructor(public code: "IMAGE_STORAGE_FAILED" | "IMAGE_STORAGE_CLEANUP_REQUIRED" | "IMAGE_RESERVATION_UNCONFIRMED",
@@ -25,7 +25,7 @@ export async function processAndStoreImage(input: Buffer, options: ImageProcessi
       thumbnailWidth: result.thumbnail.width, thumbnailHeight: result.thumbnail.height,
       contentType: "image/webp" as const, gpsRemovedAt: result.metadataStrippedAt };
   } catch (error) {
-    if (!reserved && error instanceof ReservationOutcomeUnknownError) {
+    if (error instanceof StorageWriteOutcomeUnknownError) {
       throw new ImageStorageError("IMAGE_RESERVATION_UNCONFIRMED", [], [assetId]);
     }
     if (reserved) {

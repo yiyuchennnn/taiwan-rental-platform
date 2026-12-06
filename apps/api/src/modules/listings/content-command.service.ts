@@ -174,6 +174,7 @@ export function createContentCommandService(
             source: proof.sourceReference,
             revision: proof.revision,
             checks: proof.checks,
+            ...(proof.verifiedChannels ? { verifiedChannels: proof.verifiedChannels } : {}),
           }
         : null,
     });
@@ -251,7 +252,6 @@ export function createContentCommandService(
   }
   return {
     async create(auth: AuthenticatedSession, key: string, input: unknown) {
-      const value = createContentSchema.parse(input);
       return command(
         auth,
         "CREATE_LISTING",
@@ -259,6 +259,7 @@ export function createContentCommandService(
         undefined,
         input,
         async (tx) => {
+          const value = createContentSchema.parse(input);
           await space(tx, auth.user.id, "DRAFT");
           const data = dataForPatch(null, value.draft);
           const row = await tx.listing.create({
@@ -335,8 +336,8 @@ export function createContentCommandService(
       key: string,
       input: unknown,
     ) {
-      const value = saveContentSchema.parse(input);
       return command(auth, "SAVE_LISTING", key, id, input, async (tx) => {
+        const value = saveContentSchema.parse(input);
         const row = await owned(tx, auth.user.id, id);
         version(row, value.expectedRevision);
         if (row.status !== "DRAFT" && row.status !== "ARCHIVED")
@@ -400,7 +401,8 @@ export function createContentCommandService(
         if (row.status !== "DRAFT" && row.status !== "ARCHIVED")
           fail(409, "CONTENT_STATE_CONFLICT", "目前狀態不能預覽發布");
         const report = await validation(tx, row);
-        const proof = await evidence(tx, row, clock());
+        const at = clock();
+        const proof = await evidence(tx, row, at);
         const contextDigest = await context(tx, row, proof);
         await tx.listingPreview.deleteMany({
           where: { ownerId: auth.user.id, listingId: id },
@@ -417,6 +419,7 @@ export function createContentCommandService(
           id: preview.id,
           revision: row.revision,
           validation: report,
+          publicationEvidenceStatus: evidenceMatches(proof, row, at) ? "AVAILABLE" : "UNAVAILABLE",
           confirmationRequired: true,
         };
       });
@@ -497,8 +500,8 @@ export function createContentCommandService(
           rent: row.rent,
           feeSummary: report.feeSummary,
           contactName: row.contactName,
-          contactPhone: row.contactPhone,
-          contactLine: row.contactLine,
+          contactPhone: proof?.verifiedChannels?.phone === false ? null : row.contactPhone,
+          contactLine: proof?.verifiedChannels?.line === false ? null : row.contactLine,
           cityCode: address.address!.cityCode,
           districtCode: address.address!.districtCode,
           images: media.map((p) => ({

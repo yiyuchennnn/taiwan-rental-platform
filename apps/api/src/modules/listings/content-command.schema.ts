@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { draftPatchSchema } from "./draft.schema.js";
+import { draftWritePatchSchema } from "./draft.schema.js";
 export const revisionSchema = z.number().int().min(1).max(2147483646);
 // Current writes use explicit selected levels, never expand a historical RANGE.
-export const currentWorkPatchSchema = draftPatchSchema.extend({
+export const currentWorkPatchSchema = draftWritePatchSchema.extend({
   floorMode: z
     .enum(["SINGLE", "MULTIPLE", "ENTIRE_BUILDING"])
     .nullable()

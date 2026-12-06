@@ -4,7 +4,7 @@ import type { Listing, Prisma, PrismaClient } from "@prisma/client";
 import type { AuthenticatedSession } from "../auth/require-auth.js";
 import { childFields, patchDraftDetails, readDraftDetails } from "./draft-details.js";
 import { validNewOccupancy } from "./input-rules.js";
-import { draftPatchSchema } from "./draft.schema.js";
+import { draftPatchSchema, draftWritePatchSchema } from "./draft.schema.js";
 import { patchDraftAddress, readDraftAddress } from "./draft-address.js";
 
 export class DraftError extends Error {
@@ -20,7 +20,7 @@ export const unavailableDraftPolicy: DraftCreationPolicy = async () => {
 };
 
 export function dataForPatch(current: Listing | null, input: unknown): Prisma.ListingUncheckedUpdateInput {
-  const patch = draftPatchSchema.parse(input);
+  const patch = draftWritePatchSchema.parse(input);
   const { address: _address, utilityCharges: _utilities, equipmentItems: _equipment, feeItems: _fees, ...scalars } = patch;
   const data: Prisma.ListingUncheckedUpdateInput = { ...scalars,
     availableFrom: patch.availableFrom === undefined ? undefined : patch.availableFrom === null ? null : new Date(`${patch.availableFrom}T00:00:00.000Z`),

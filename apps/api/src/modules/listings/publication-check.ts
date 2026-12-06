@@ -1,5 +1,5 @@
 import { draftPatchSchema } from './draft.schema.js';
-import { equipmentCodes, validNewOccupancy } from './input-rules.js';
+import { currentServiceFeeItemSchema, equipmentCodes, validNewOccupancy } from './input-rules.js';
 import { summarizeRentalFees } from './fee-summary.js';
 
 export interface PublicationCandidate { [key: string]: unknown }
@@ -63,15 +63,22 @@ export function checkConfirmedPublicationRules(candidate: PublicationCandidate, 
     if (u.mode === 'METERED' && (u.variableRate ? !u.description : u.rate == null || !u.unit)) add('METERED_DETAILS_REQUIRED',`utilityCharges.${kind}`);
   }
   const fees = v.feeItems ?? [];
-  if(v.serviceFeeDescription && !fees.some(f=>f.kind==='SERVICE')) add('SERVICE_FEE_DETAILS_REQUIRED','feeItems');
+  if (v.serviceFeeDescription) add('LEGACY_SERVICE_FEE_DESCRIPTION_REQUIRES_CLEARANCE','serviceFeeDescription');
+  const serviceFees = fees.filter(fee => fee.kind === 'SERVICE');
+  if (serviceFees.length !== 1) add('SERVICE_FEE_SELECTION_REQUIRED','feeItems');
   if (!fees.some(f => f.kind === 'MANAGEMENT')) add('MANAGEMENT_FEE_REQUIRED','feeItems');
   fees.forEach((f,index) => {
     const path = `feeItems.${index}`;
+    if (f.kind === 'SERVICE') {
+      const service = currentServiceFeeItemSchema.safeParse(f);
+      if (!service.success) add('SERVICE_FEE_CONFIRMATION_REQUIRED',path);
+      else if (service.data.mode === 'PERCENT' && (!service.data.paymentTiming || !service.data.payee)) {
+        add('SERVICE_PAYMENT_DETAILS_REQUIRED',path);
+      }
+      return;
+    }
     if (f.mode === 'FIXED' && (f.amount == null || !f.frequency)) add('FIXED_FEE_REQUIRED',path);
-    if (f.mode === 'PERCENT' && (f.percentage == null || !f.frequency)) add('PERCENTAGE_FEE_REQUIRED',path);
     if (f.mode === 'USAGE' && !f.description) add('USAGE_DESCRIPTION_REQUIRED',path);
-    if (f.kind === 'SERVICE' && !['NONE','FIXED','PERCENT'].includes(f.mode)) add('SERVICE_FEE_MODE_INVALID',path);
-    if (f.kind === 'SERVICE' && f.mode !== 'NONE' && (f.frequency !== 'ONCE' || !f.paymentTiming || !f.payee)) add('SERVICE_PAYMENT_DETAILS_REQUIRED',path);
     if (f.kind === 'MANAGEMENT' && !f.required) add('MANAGEMENT_IS_REQUIRED',path);
   });
   for (const prefix of ['car','motorcycle'] as const) {
@@ -85,5 +92,5 @@ export function checkConfirmedPublicationRules(candidate: PublicationCandidate, 
   if (media.filter(p => p.isCover === true).length !== 1) add('EXACTLY_ONE_COVER_REQUIRED','media');
   media.forEach((photo,index) => { if (!photo.asset?.displayUrl?.trim() || !photo.asset.thumbnailUrl?.trim() || !photo.asset.gpsRemovedAt) add('PHOTO_PROCESSING_UNCONFIRMED',`media.${index}.asset`); });
   return { confirmedRulesPassed: issues.length === 0, issues, outstandingChecks: outstandingPublicationChecks,
-    feeSummary: parsed.success && v.rent != null && !issues.some(i => i.path.startsWith('feeItems') || i.path.startsWith('utilityCharges') || i.path.startsWith('deposit')) ? summarizeRentalFees(v.rent,fees,utilities,{mode:v.depositMode ?? null,amount:v.deposit ?? null,months:v.depositMonths ?? null}) : null };
+    feeSummary: parsed.success && v.rent != null && !issues.some(i => i.path.startsWith('feeItems') || i.path === 'serviceFeeDescription' || i.path.startsWith('utilityCharges') || i.path.startsWith('deposit')) ? summarizeRentalFees(v.rent,fees,utilities,{mode:v.depositMode ?? null,amount:v.deposit ?? null,months:v.depositMonths ?? null}) : null };
 }

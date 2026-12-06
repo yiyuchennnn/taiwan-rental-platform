@@ -2,7 +2,7 @@ import {
   publicListingSchema,
   operationReceiptSchema,
 } from "../src/modules/listings/content-contract.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { beforeAll, afterAll, expect, test } from "vitest";
 import request from "supertest";
 import sharp from "sharp";
@@ -192,6 +192,7 @@ function fields() {
     })),
     feeItems: [
       { kind: "MANAGEMENT", label: "管理費", mode: "NONE", required: true },
+      { kind: "SERVICE", label: "服務費", mode: "NONE", required: true },
     ],
   };
 }
@@ -283,6 +284,7 @@ test("without UI: register, login, draft, real processing, preview, publish, gua
     .get(`/api/v1/listings/${row.publicId}`)
     .expect(200);
   publicListingSchema.parse(publicResult.body.data.listing);
+  expect(publicResult.body.data.listing.feeSummary.serviceFee).toEqual({ mode: "NONE", amount: 0 });
   const json = JSON.stringify(publicResult.body);
   for (const value of [
     "私人地址",
@@ -313,6 +315,69 @@ test("without UI: register, login, draft, real processing, preview, publish, gua
     .get(`/api/v1/me/listings/${id}`)
     .set("Authorization", user.bearer)
     .expect(401);
+});
+
+test("historical fixed service fees stay readable and need an explicit choice before publication", async () => {
+  const user = await identity();
+  const { id } = await complete(user.bearer);
+  const old = { kind: "SERVICE", label: "舊服務費", mode: "FIXED", amount: 5000,
+    frequency: "ONCE", required: true, paymentTiming: "簽約時", payee: "刊登者" };
+  await fixture.db.listingFeeItem.updateMany({ where: { listingId: id, kind: "SERVICE" }, data: old });
+  await fixture.db.listing.update({ where: { id }, data: { serviceFeeDescription: "曾約定另收 5000 元" } });
+
+  const save = (revision: number, patch: unknown) => request(runtime)
+    .patch(`/api/v1/me/listings/${id}/work-version`)
+    .set("Authorization", user.bearer).set("Idempotency-Key", randomUUID())
+    .send({ expectedRevision: revision, patch });
+  const listing = await read(id, user.bearer);
+  expect(listing.feeItems).toContainEqual(expect.objectContaining(old));
+  await save(listing.revision, { title: "未寫入", feeItems: [old] }).expect(400);
+  await save(listing.revision, { description: "保留歷史費用的文字更新" }).expect(200);
+  const unchanged = await read(id, user.bearer);
+  expect(unchanged.title).toBe(listing.title);
+  expect(unchanged.feeItems).toContainEqual(expect.objectContaining(old));
+
+  const invalid = await preview(id, user.bearer, unchanged.revision);
+  expect(invalid.validation.issues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining([
+    "LEGACY_SERVICE_FEE_DESCRIPTION_REQUIRES_CLEARANCE", "SERVICE_FEE_CONFIRMATION_REQUIRED",
+  ]));
+  await publish(id, user.bearer, unchanged.revision, invalid.id).expect(400);
+
+  await save(unchanged.revision, {
+    rent: 20001, serviceFeeDescription: null,
+    feeItems: [fields().feeItems[0], { ...old, label: "服務費", mode: "PERCENT", amount: null, percentage: 50 }],
+  }).expect(200);
+  const current = await read(id, user.bearer);
+  const ready = await preview(id, user.bearer, current.revision);
+  expect(ready.validation.confirmedRulesPassed).toBe(true);
+  const expected = { mode: "HALF_MONTH", amount: 10001, paymentTiming: "簽約時", payee: "刊登者" };
+  expect(ready.validation.feeSummary.serviceFee).toMatchObject(expected);
+  expect(ready.validation.feeSummary.fixedMonthlyTotal).toBe(20001);
+  await publish(id, user.bearer, current.revision, ready.id).expect(200);
+  const result = await request(runtime).get(`/api/v1/listings/${current.publicId}`).expect(200);
+  expect(result.body.data.listing.feeSummary.serviceFee).toMatchObject(expected);
+});
+
+test("a successful old fee write can replay its original receipt but a new key cannot create that fee", async () => {
+  const user = await identity();
+  const draft = await fixture.db.listing.create({ data: { publisherId: user.id } });
+  // Fixture for a request committed before the change. Keys are in canonical
+  // order so this is the same digest written by the existing command service.
+  const historicalFee = { amount: 5000, frequency: "ONCE", kind: "SERVICE", label: "服務費", mode: "FIXED", required: true };
+  const input = { draft: { feeItems: [historicalFee] } };
+  const key = randomUUID();
+  await fixture.db.listingFeeItem.create({ data: { ...historicalFee, listingId: draft.id } });
+  const previous = await fixture.db.contentOperation.create({ data: {
+    ownerId: user.id, type: "CREATE_LISTING", requestKey: key, listingId: draft.id, revision: draft.revision, resultStatus: "DRAFT",
+    requestDigest: createHash("sha256").update(JSON.stringify({ input, target: null })).digest("hex"),
+  } });
+
+  const replay = await create(user.bearer, input.draft, key);
+  expect(replay.id).toBe(previous.id);
+  expect(replay.resourceId).toBe(draft.id);
+  await request(runtime).post("/api/v1/me/listings").set("Authorization", user.bearer).set("Idempotency-Key", randomUUID())
+    .send(input).expect(400);
+  expect(await fixture.db.listing.count({ where: { publisherId: user.id } })).toBe(1);
 });
 test("default runtime cannot publish using fixture-looking client approval or an absent formal evidence service", async () => {
   const user = await identity(),

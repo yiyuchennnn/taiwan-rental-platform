@@ -610,18 +610,18 @@ test("new detail collections cannot be silently overwritten via legacy aggregate
   expect(read.body.data.draft).toMatchObject({ equipmentItems: [{ code: "BED", status: "YES" }], utilityCharges: [{ kind: "WATER", mode: "BY_BILL" }], feeItems: [{ amount: 1000 }] });
 });
 
-test('R03 service percentage and payment details round trip without touching other child data', async () => {
+test('R03 half-month service fee and payment details round trip on the compatibility route', async () => {
   const { token } = await readyDraftIdentity();
   const payload = { rent: 20001, contactPhone: '0912345678', feeItems: [
     { kind: 'MANAGEMENT', label: '管理費', mode: 'NONE', required: true },
-    { kind: 'SERVICE', label: '服務費', mode: 'PERCENT', percentage: 12.25, frequency: 'ONCE', required: true, paymentTiming: '簽約時', payee: '房仲公司' },
+    { kind: 'SERVICE', label: '服務費', mode: 'PERCENT', percentage: 50, frequency: 'ONCE', required: true, paymentTiming: '簽約時', payee: '房仲公司' },
   ] };
   const result = await request(app).post('/api/v1/drafts').set('Authorization', `Bearer ${token}`).send(payload).expect(201);
   const id = result.body.data.draft.id;
   expect(result.body.data.draft).toMatchObject({ rent: payload.rent, contactPhone: payload.contactPhone, feeItems: expect.arrayContaining(payload.feeItems.map(item => expect.objectContaining(item))) });
   const before = await orm.listingFeeItem.findMany({ where: { listingId: id }, orderBy: { id: 'asc' } });
   await request(app).patch(`/api/v1/drafts/${id}`).set('Authorization', `Bearer ${token}`).send({
-    title: '不應保存', feeItems: [{ ...payload.feeItems[1], percentage: 100.01 }],
+    title: '不應保存', feeItems: [{ ...payload.feeItems[1], percentage: 12.25 }],
   }).expect(400);
   expect(await orm.listingFeeItem.findMany({ where: { listingId: id }, orderBy: { id: 'asc' } })).toEqual(before);
   expect((await orm.listing.findUniqueOrThrow({ where: { id } })).title).toBeNull();

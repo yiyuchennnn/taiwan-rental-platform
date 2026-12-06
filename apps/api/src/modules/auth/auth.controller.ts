@@ -1,10 +1,12 @@
-import type { RequestHandler } from "express";
+import type { RequestHandler, Response } from "express";
 import { ZodError } from "zod";
 import { EmailAlreadyExistsError, InvalidCredentialsError, type createAuthService } from "./auth.service.js";
 import type { SessionService } from "./session.service.js";
 import type { AuthenticatedSession } from "./require-auth.js";
 
-export function createAuthControllers(auth: ReturnType<typeof createAuthService>, sessions: SessionService) {
+type SendSession = (res: Response, user: AuthenticatedSession["user"], session: Awaited<ReturnType<SessionService["create"]>>) => void;
+
+export function createAuthControllers(auth: ReturnType<typeof createAuthService>, sessions: SessionService, sendSession?: SendSession) {
   function endpoint(action: RequestHandler): RequestHandler {
     return async (req, res, next) => {
       res.setHeader("Cache-Control", "no-store");
@@ -29,6 +31,7 @@ export function createAuthControllers(auth: ReturnType<typeof createAuthService>
     login: endpoint(async (req, res) => {
       const user = await auth.loginUser(req.body);
       const session = await sessions.create(user.id);
+      if (sendSession) { sendSession(res, user, session); return; }
       // No Cookie or client-selected user ID is accepted as authentication.
       res.status(200).json({ data: { user, accessToken: session.token, tokenType: "Bearer", expiresAt: session.expiresAt } });
     }),

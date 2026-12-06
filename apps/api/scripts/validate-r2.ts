@@ -1,6 +1,6 @@
-import "dotenv/config";
 import assert from "node:assert/strict";
 import { get } from "node:https";
+import { pathToFileURL } from "node:url";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import sharp from "sharp";
 import { HeadObjectCommand } from "@aws-sdk/client-s3";
@@ -8,6 +8,22 @@ import { readR2Config, createR2Client } from "../src/modules/media/r2-config.js"
 import { R2ImageStore } from "../src/modules/media/r2-image-store.js";
 import { processAndStoreImage, ImageStorageError } from "../src/modules/media/process-and-store.js";
 import { processImage } from "../src/modules/media/process-image.js";
+
+const objectNames = ["reservation.json", "display.webp", "thumbnail.webp"] as const;
+const validationId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export async function inspectObjects(client: ReturnType<typeof createR2Client>, config: Pick<ReturnType<typeof readR2Config>, "bucket" | "prefix">, id: string) {
+  if (!validationId.test(id)) throw new Error("Expected a validation UUIDv4");
+  return Promise.all(objectNames.map(async name => {
+    try {
+      await client.send(new HeadObjectCommand({ Bucket: config.bucket, Key: `${config.prefix}/${id}/${name}` }));
+      return { name, outcome: "PRESENT", http: 200 } as const;
+    } catch (error) {
+      const http = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+      return { name, outcome: http === 404 ? "ABSENT" : "UNCONFIRMED", http: typeof http === "number" ? http : null } as const;
+    }
+  }));
+}
 
 async function readHttps(url: URL) {
   const proxy = process.env.HTTPS_PROXY ?? process.env.https_proxy ?? process.env.HTTP_PROXY ?? process.env.http_proxy;
@@ -29,10 +45,22 @@ async function readHttps(url: URL) {
 
 let validationStage = "configuration";
 async function main() {
-  // Explicit opt-in: this command writes tiny test objects, never creates/configures buckets.
-  if (process.env.R2_RUN_REMOTE_VALIDATION !== "1") throw new Error("Set R2_RUN_REMOTE_VALIDATION=1 to opt into remote test writes");
+  const args = process.argv.slice(2);
+  const inspect = args[0] === "--inspect" && args.length === 2 && validationId.test(args[1]!);
+  if (args.length && !inspect) { validationStage = "arguments"; throw new Error("Expected --inspect and a validation UUIDv4"); }
+  if (!inspect && process.env.R2_RUN_REMOTE_VALIDATION !== "1") throw new Error("Set R2_RUN_REMOTE_VALIDATION=1 to opt into remote test writes");
   const config = readR2Config();
   const client = createR2Client(config);
+  if (inspect) {
+    validationStage = "inspect-previous";
+    try {
+      const objects = await inspectObjects(client, config, args[1]!);
+      console.log(JSON.stringify({ scope: "validation-prefix", id: args[1], mode: "HEAD_ONLY", objects }));
+      // A present key needs the original ownership proof before any future cleanup.
+      if (objects.some(object => object.outcome !== "ABSENT")) process.exitCode = 1;
+      return;
+    } finally { client.destroy(); }
+  }
   const store = new R2ImageStore(client, config.bucket, config.prefix);
   const cleanup = new Set<string>();
   try {
@@ -80,13 +108,12 @@ async function main() {
     console.log("PASS: real R2 write, readback, signed GET and unsigned S3 GET rejection");
     validationStage = "cleanup";
     await store.remove(receipt.assetId);
-    for (const name of ["reservation.json", "display.webp", "thumbnail.webp"]) {
-      let absent = false;
-      try { await client.send(new HeadObjectCommand({ Bucket: config.bucket, Key: `${config.prefix}/${receipt.assetId}/${name}` })); }
-      catch (error) { if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404) absent = true; else throw error; }
-      assert.ok(absent, "Validation object must be absent after cleanup");
-    }
     cleanup.delete(receipt.assetId);
+    const objects = await inspectObjects(client, config, receipt.assetId);
+    if (objects.some(object => object.outcome !== "ABSENT")) {
+      console.error(`Cleanup requires read-only verification: ${config.prefix}/${receipt.assetId}`);
+      throw new Error("Validation objects must be absent after cleanup");
+    }
     console.log("PASS: all validation objects deleted; no public bucket setting was changed");
   } finally {
     for (const id of cleanup) {
@@ -96,11 +123,14 @@ async function main() {
     client.destroy();
   }
 }
-main().catch(error => {
-  // Never print SDK error stacks, keys, request headers or presigned URLs.
-  const code = error instanceof ImageStorageError ? error.code : "R2_VALIDATION_NOT_COMPLETED";
-  console.error(code);
-  console.error(`Validation stage: ${validationStage}`);
-  if (process.env.R2_RUN_REMOTE_VALIDATION !== "1") console.error("Remote writes are disabled. See docs/decisions/R2驗證設定與操作指引.md");
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  import("dotenv/config").then(main).catch(error => {
+    // Never print SDK error stacks, keys, request headers or presigned URLs.
+    const code = error instanceof ImageStorageError ? error.code : "R2_VALIDATION_NOT_COMPLETED";
+    console.error(code);
+    console.error(`Validation stage: ${validationStage}`);
+    if (validationStage === "arguments") console.error("Usage: validate:r2 [--inspect <validation UUIDv4>]");
+    else if (validationStage === "configuration" && process.env.R2_RUN_REMOTE_VALIDATION !== "1") console.error("Check configured R2 credentials and scope. Remote writes require R2_RUN_REMOTE_VALIDATION=1.");
+    process.exitCode = 1;
+  });
+}

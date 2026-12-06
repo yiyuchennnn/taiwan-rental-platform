@@ -16,6 +16,18 @@ enum UserRole {
   ADMIN
 }
 
+enum AccountState {
+  ACTIVE
+  SELF_PAUSED
+  RESTRICTED
+}
+
+enum AccountLifecycleAction {
+  PAUSE_PREVIEW
+  SELF_PAUSE
+  SELF_RESUME
+}
+
 enum PaidPlan {
   BASIC
   ADVANCED
@@ -76,6 +88,10 @@ model User {
   role          UserRole       @default(RENTER)
   publisherType PublisherType?
   isActive      Boolean        @default(true)
+  accountState    AccountState @default(ACTIVE)
+  accountRevision Int          @default(1)
+  selfPausedAt    DateTime?
+  accountEvents   AccountLifecycleEvent[]
 
   // 02-11：僅保存驗證結果，不代表已完成驗證流程。
   emailVerifiedAt     DateTime?
@@ -87,6 +103,7 @@ model User {
   sessions          AuthSession[]
   entitlementAccount EntitlementAccount?
   entitlementPeriods EntitlementPeriod[]
+  articleDrafts ArticleDraft[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -119,6 +136,58 @@ model EntitlementPeriod {
 
   @@unique([source, sourceReference])
   @@index([userId, startsAt, endsAt])
+}
+
+// Member working content is separate from the confirmed public snapshot.
+model ArticleDraft {
+  id String @id @default(uuid())
+  ownerId String
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  revision Int @default(1)
+  status String @default("DRAFT")
+  title String?
+  summary String?
+  category String?
+  bodyText String?
+  publicId String? @unique
+  firstPublishedAt DateTime?
+  moderationStatus ModerationStatus @default(NONE)
+  archiveReason String?
+  publication ArticlePublication?
+  trashedAt DateTime?
+  recoveryUntil DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([ownerId, status, updatedAt, id])
+}
+
+model ArticlePublication {
+  publicId String @id
+  articleId String @unique
+  article ArticleDraft @relation(fields: [articleId], references: [id], onDelete: Cascade)
+  revision Int
+  sourceRevision Int
+  accountRevision Int
+  coverAssetId String
+  sourceReference String
+  snapshot Json
+  publishedAt DateTime
+  @@index([publishedAt, publicId])
+}
+
+// Safe durable receipts intentionally do not preserve article text snapshots.
+model ArticleDraftOperation {
+  id String @id @default(uuid())
+  ownerId String
+  type String
+  requestKey String
+  requestDigest String
+  articleId String
+  revision Int
+  resultStatus String
+  createdAt DateTime @default(now())
+  @@unique([ownerId, type, requestKey])
+  @@index([articleId])
 }
 
 // Opaque bearer tokens are returned once; only SHA-256 digests are retained.
@@ -405,13 +474,30 @@ model MediaUpload {
   namespace String
   state String
   reservedBytes BigInt
+  // Measured formal bytes once attached; retained through cleanup/deletion.
+  // Null means historical usage is not proven, never an assumed zero.
+  formalBytes BigInt?
   leaseUntil DateTime
   rightsConfirmedAt DateTime
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  replacement MediaReplacement? @relation("ReplacementUpload")
+  replacementRetirement MediaReplacement? @relation("RetiredUpload")
   @@index([listingId, state])
+  @@index([ownerId, state])
+  @@index([namespace, state, id])
   @@unique([ownerId, requestKey])
   @@index([state, leaseUntil])
+}
+
+model MediaReplacement {
+  uploadId String @id
+  upload MediaUpload @relation("ReplacementUpload", fields: [uploadId], references: [id], onDelete: Restrict)
+  mediaId String
+  retiredUploadId String? @unique
+  retiredUpload MediaUpload? @relation("RetiredUpload", fields: [retiredUploadId], references: [id], onDelete: Restrict)
+  baselineUsedBytes BigInt
+  state String
 }
 
 // New R02 data is explicit. Legacy free-text/scalar fields are retained, never guessed.
@@ -484,6 +570,7 @@ model ListingPublication {
   snapshot Json
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  publicMapAssignments PublicMapAssignment[]
 }
 model ContentEvent {
   id String @id @default(uuid())
@@ -494,4 +581,113 @@ model ContentEvent {
   createdAt DateTime @default(now())
   @@unique([operationId,type])
   @@index([listingId,revision])
+}
+
+enum ListingVerificationKind {
+  EMAIL
+  PUBLISHER
+  PHONE
+  LINE
+  ADDRESS
+}
+
+enum ListingVerificationAuthorityType {
+  REVIEWER
+  PROVIDER
+}
+
+// Append-only approved facts and targeted revocations. The scope may be an
+// account or a listing. Only binding digests and opaque decision references
+// belong here; evidence documents and access credentials stay with the source.
+model ListingVerificationDecision {
+  id                      String @id @default(uuid())
+  sequence                BigInt @unique @default(autoincrement())
+  ownerId                 String
+  scopeId                 String
+  kind                    ListingVerificationKind
+  subjectDigest           String
+  boundRevision           Int?
+  sourceType              ListingVerificationAuthorityType
+  sourceAuthority         String
+  sourceActorReference    String
+  sourceDecisionReference String
+  decidedAt               DateTime
+  expiresAt               DateTime?
+  recordedAt              DateTime @default(now())
+  revokesId               String?
+  revokes                 ListingVerificationDecision? @relation("VerificationRevocation", fields: [revokesId], references: [id], onDelete: Restrict)
+  revocations             ListingVerificationDecision[] @relation("VerificationRevocation")
+
+  @@unique([sourceType, sourceAuthority, sourceDecisionReference, kind], map: "ListingVerificationDecision_source_key")
+  @@index([ownerId, scopeId, kind, subjectDigest, decidedAt, sequence], map: "ListingVerificationDecision_current_idx")
+  @@index([revokesId, decidedAt])
+}
+
+// Immutable account receipts and confirmation contexts; never store passwords,
+// renewal authorizations, private listing snapshots or external evidence here.
+model AccountLifecycleEvent {
+  id                 String @id @default(uuid())
+  userId             String
+  user               User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  action             AccountLifecycleAction
+  fromState          AccountState
+  toState            AccountState
+  revision           Int
+  actorSessionId     String?
+  requestKey         String?
+  requestDigest      String?
+  contextDigest      String?
+  expiresAt          DateTime?
+  affectedListingIds String[] @default([])
+  affectedArticleIds String[] @default([])
+  revokedSessions    Int @default(0)
+  createdAt          DateTime @default(now())
+
+  @@unique([userId, action, requestKey])
+  @@index([userId, createdAt])
+}
+
+
+/// A separately reviewed and attributed public area dataset, explicitly selected at runtime.
+model PublicMapRelease {
+  authority String
+  revision String
+  approvedAt DateTime?
+  revokedAt DateTime?
+  areas PublicMapArea[]
+
+  @@id([authority, revision])
+}
+
+/// Public representative position and coarse bounds only. No private coordinate or property relation.
+model PublicMapArea {
+  id String @id @default(uuid())
+  authority String
+  sourceRevision String
+  latitude Decimal @db.Decimal(10, 7)
+  longitude Decimal @db.Decimal(10, 7)
+  west Decimal @db.Decimal(10, 7)
+  south Decimal @db.Decimal(10, 7)
+  east Decimal @db.Decimal(10, 7)
+  north Decimal @db.Decimal(10, 7)
+  release PublicMapRelease @relation(fields: [authority, sourceRevision], references: [authority, revision], onDelete: Restrict, onUpdate: Restrict)
+  assignments PublicMapAssignment[]
+
+  @@unique([authority, sourceRevision, id])
+  @@index([authority, sourceRevision, longitude, latitude])
+}
+
+/// Trust boundary is the approved projection data source. An editorial or privacy revision invalidates an older assignment.
+model PublicMapAssignment {
+  authority String
+  sourceRevision String
+  publicId String
+  publicationRevision Int
+  areaId String
+  area PublicMapArea @relation(fields: [authority, sourceRevision, areaId], references: [authority, sourceRevision, id], onDelete: Restrict, onUpdate: Restrict, map: "PublicMapAssignment_area_release_fkey")
+  publication ListingPublication @relation(fields: [publicId], references: [publicId], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([authority, sourceRevision, publicId, publicationRevision])
+  @@index([publicId])
+  @@index([authority, sourceRevision, areaId])
 }

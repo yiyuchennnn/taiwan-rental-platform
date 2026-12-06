@@ -31,17 +31,35 @@ export function createDraftMediaRouter(db: PrismaClient, deps?: MediaDependencie
     return value as number|undefined;
   };
   router.get("/", endpoint(async (req, res) => res.json({ data: { images: await service!.list(auth(res), req.params.id as string) } })));
-  router.post("/", endpoint(async (req, res, next) => {
+  router.get("/capacity", endpoint(async (req, res) => res.json({ data: await service!.capacity(auth(res), req.params.id as string) })));
+  const imageIntent = endpoint(async (req, res, next) => {
     await service!.list(auth(res), req.params.id as string);
     res.locals.imageExpectedRevision=revision(req);
     if (req.get("X-Image-Rights-Confirmed") !== "true") throw new MediaError(400, "IMAGE_RIGHTS_REQUIRED", "請確認你有權使用此圖片");
     z.uuidv4().parse(req.get("Idempotency-Key"));
     if (!req.is(["image/jpeg", "image/png", "image/webp", "application/octet-stream"])) throw new MediaError(415, "UNSUPPORTED_IMAGE_FORMAT", "請上傳 JPEG、PNG 或 WebP");
     next();
-  }), express.raw({ type: () => true, limit: deps?.options.maxInputBytes ?? 1, inflate: false }), endpoint(async (req, res) => {
+  });
+  const imageBody = express.raw({ type: () => true, limit: deps?.options.maxInputBytes ?? 1, inflate: false });
+  router.post("/", imageIntent, imageBody, endpoint(async (req, res) => {
     if (!Buffer.isBuffer(req.body)) throw new MediaError(400, "EMPTY_IMAGE", "請提供圖片內容");
     const images = await service!.upload(auth(res), req.params.id as string, req.body, true, req.get("Idempotency-Key")!,res.locals.imageExpectedRevision);
     res.status(201).json({ data: { images } });
+  }));
+  router.get("/replacements/:requestKey", endpoint(async (req, res) => {
+    const key = z.uuidv4().parse(req.params.requestKey);
+    res.json({ data: await service!.replacementStatus(auth(res), req.params.id as string, key) });
+  }));
+  router.get("/:mediaId/replacement", endpoint(async (req, res) => {
+    res.json({ data: await service!.previewReplacement(auth(res), req.params.id as string, req.params.mediaId as string) });
+  }));
+  router.post("/:mediaId/replacement", imageIntent, imageBody, endpoint(async (req, res) => {
+    if (!Buffer.isBuffer(req.body)) throw new MediaError(400, "EMPTY_IMAGE", "請提供圖片內容");
+    const expectedRevision = res.locals.imageExpectedRevision;
+    if (expectedRevision === undefined) throw new MediaError(400, "REVISION_REQUIRED", "請提供目前內容版本");
+    const receipt = await service!.replace(auth(res), req.params.id as string, req.params.mediaId as string,
+      req.body, true, req.get("Idempotency-Key")!, expectedRevision);
+    res.json({ data: receipt });
   }));
   router.put("/order", endpoint(async (req, res) => {
     const { ids } = z.object({ ids: z.array(z.string().min(1).max(200)).max(30), expectedRevision:z.number().int().positive().optional() }).strict().parse(req.body);

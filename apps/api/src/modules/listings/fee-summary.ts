@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
-import { feeItemSchema, utilityChargeSchema } from './input-rules.js';
+import { currentServiceFeeItemSchema, feeItemSchema, utilityChargeSchema } from './input-rules.js';
 
 type Fee = z.infer<typeof feeItemSchema>;
 type Utility = z.infer<typeof utilityChargeSchema>;
@@ -17,6 +17,7 @@ export function summarizeRentalFees(rent: number, fees: Fee[], utilities: Utilit
   const oneTimeUtilities: { kind: string; amount: number }[] = [];
   const usage: string[] = [];
   fees.forEach((fee, index) => {
+    if (fee.kind === 'SERVICE' && fee.mode === 'NONE') return;
     if (!fee.required) { optional.push(index); return; }
     if (fee.mode === 'NONE' || fee.mode === 'INCLUDED') return;
     if (fee.mode === 'USAGE') { usage.push(`feeItems.${index}`); return; }
@@ -37,7 +38,16 @@ export function summarizeRentalFees(rent: number, fees: Fee[], utilities: Utilit
   const average = twelfths.div(12);
   const depositAmount = deposit.mode === 'NONE' ? 0 : deposit.mode === 'FIXED' ? deposit.amount
     : deposit.mode === 'MONTHS' && deposit.months != null ? round(d(rent).mul(deposit.months)) : null;
+  const serviceItems = fees.filter(fee => fee.kind === 'SERVICE');
+  const selection = currentServiceFeeItemSchema.safeParse(serviceItems.length === 1 ? serviceItems[0] : undefined);
+  const serviceCharge = oneTime.find(item => fees[item.index]?.kind === 'SERVICE');
+  const serviceFee = !selection.success ? undefined : selection.data.mode === 'NONE'
+    ? { mode: 'NONE' as const, amount: 0 as const }
+    : serviceCharge?.amount != null && serviceCharge.paymentTiming && serviceCharge.payee
+      ? { mode: 'HALF_MONTH' as const, amount: serviceCharge.amount,
+          paymentTiming: serviceCharge.paymentTiming, payee: serviceCharge.payee, index: serviceCharge.index }
+      : undefined;
   return { rent, fixedMonthlyTotal: complete ? round(average) : null,
     approximate: complete && !average.isInteger(), usageCharges: usage, optionalFeeIndexes: optional,
-    oneTimeFees: oneTime, oneTimeUtilities, depositAmount, guaranteedMoveInTotal: null };
+    oneTimeFees: oneTime, oneTimeUtilities, depositAmount, guaranteedMoveInTotal: null, ...(serviceFee && { serviceFee }) };
 }

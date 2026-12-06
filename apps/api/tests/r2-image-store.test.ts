@@ -6,6 +6,7 @@ import { expect, test } from "vitest";
 import { readR2Config } from "../src/modules/media/r2-config.js";
 import { R2ImageStore } from "../src/modules/media/r2-image-store.js";
 import { processAndStoreImage } from "../src/modules/media/process-and-store.js";
+import { inspectObjects } from "../scripts/validate-r2.js";
 
 const endpoint = `https://${"a".repeat(32)}.r2.cloudflarestorage.com`;
 const testConfig = { R2_ENDPOINT: endpoint, R2_BUCKET: "validation-bucket", R2_ACCESS_KEY_ID: "TEST-ONLY-ID", R2_SECRET_ACCESS_KEY: "TEST-ONLY-NOT-A-REAL-KEY" };
@@ -16,8 +17,10 @@ function harness() {
   const objects = new Map<string, StoredObject>();
   const calls: WireRequest[] = [];
   let failThumbnail = false;
+  let loseVariantAck = false;
   let loseReservationAck = false;
   let failDelete = false;
+  let deniedHead: string | undefined;
   const response = (statusCode: number, headers: Record<string, string> = {}, body: Buffer = Buffer.alloc(0)) =>
     ({ response: { statusCode, headers, body: Readable.from([body]) } });
   const client = new S3Client({ endpoint, region: "auto", forcePathStyle: true, maxAttempts: 1,
@@ -30,15 +33,19 @@ function harness() {
         if (objects.has(key) && request.headers["if-none-match"] === "*") {
           return response(412, { "content-type": "application/xml" }, Buffer.from("<Error><Code>PreconditionFailed</Code></Error>"));
         }
-        if (failThumbnail && key.endsWith("thumbnail.webp")) throw new Error("injected write failure");
+        if (failThumbnail && key.endsWith("thumbnail.webp")) return response(400);
         const data = Buffer.isBuffer(request.body) ? request.body : typeof request.body === "string" ? Buffer.from(request.body) : Buffer.alloc(0);
         objects.set(key, { data, nonce: request.headers["x-amz-meta-reservation"]!, contentType: request.headers["content-type"]!, cacheControl: request.headers["cache-control"]! });
         if (loseReservationAck && key.endsWith("reservation.json")) { loseReservationAck = false; throw new Error("injected lost acknowledgement"); }
+        if (loseVariantAck && key.endsWith("thumbnail.webp")) throw new Error("injected lost variant acknowledgement");
         return response(200);
       }
       if (request.method === "DELETE") {
         if (failDelete) throw new Error("injected delete failure");
         objects.delete(key); return response(204);
+      }
+      if (request.method === "HEAD" && deniedHead && key.endsWith(deniedHead)) {
+        return response(403);
       }
       const object = objects.get(key);
       if (!object) return response(404, { "content-type": "application/xml" }, Buffer.from("<Error><Code>NoSuchKey</Code></Error>"));
@@ -47,7 +54,8 @@ function harness() {
     } },
   });
   return { store: new R2ImageStore(client, "validation-bucket", "test-prefix"), client, objects, calls,
-    failThumbnail: () => { failThumbnail = true; }, loseReservationAck: () => { loseReservationAck = true; }, failDelete: () => { failDelete = true; } };
+    failThumbnail: () => { failThumbnail = true; }, loseReservationAck: () => { loseReservationAck = true; }, failDelete: () => { failDelete = true; },
+    denyHead: (object: string) => { deniedHead = object; }, loseVariantAck: () => { loseVariantAck = true; } };
 }
 
 test("durable reservation proof supports reconciliation and deletion after adapter restart", async () => {
@@ -60,6 +68,79 @@ test("durable reservation proof supports reconciliation and deletion after adapt
     expect(await restarted.reconcileReservation(id)).toBe("OWNED");
     await restarted.remove(id);
     expect(h.objects.size).toBe(0);
+  } finally { h.client.destroy(); }
+});
+
+test("missing reservation is absent only after both fixed image variants return 404", async () => {
+  const h = harness(), id = randomUUID();
+  const path = `/validation-bucket/test-prefix/${id}/`;
+  try {
+    h.store.restoreReservation(id, randomUUID());
+    await expect(h.store.reconcileReservation(id)).resolves.toBe("ABSENT");
+    expect(h.calls[0]).toMatchObject({ method: "HEAD", path: path + "reservation.json" });
+    expect(h.calls.slice(1).map(call => call.path).sort()).toEqual([
+      path + "display.webp", path + "thumbnail.webp",
+    ]);
+    expect(h.calls.every(call => call.method === "HEAD")).toBe(true);
+    await expect(h.store.remove(id)).rejects.toMatchObject({ code: "RESERVATION_PROOF_UNAVAILABLE" });
+  } finally { h.client.destroy(); }
+});
+
+test("read-only R2 inspection distinguishes present, absent and unknown without touching other keys", async () => {
+  const h = harness(), id = randomUUID();
+  const scope = { bucket: "validation-bucket", prefix: "test-prefix" };
+  try {
+    await h.store.reserve(id);
+    h.calls.length = 0;
+    h.denyHead("thumbnail.webp");
+    await expect(inspectObjects(h.client, scope, "../unsupported")).rejects.toThrow("validation UUIDv4");
+    expect(h.calls).toHaveLength(0);
+    await expect(inspectObjects(h.client, scope, id)).resolves.toEqual([
+      { name: "reservation.json", outcome: "PRESENT", http: 200 },
+      { name: "display.webp", outcome: "ABSENT", http: 404 },
+      { name: "thumbnail.webp", outcome: "UNCONFIRMED", http: 403 },
+    ]);
+    expect(h.calls.map(call => [call.method, call.path]).sort()).toEqual(
+      ["display.webp", "reservation.json", "thumbnail.webp"].map(name => ["HEAD", `/validation-bucket/test-prefix/${id}/${name}`]),
+    );
+    expect(h.objects.size).toBe(1);
+  } finally { h.client.destroy(); }
+});
+
+test.each(["display", "thumbnail"] as const)("missing reservation with an existing %s retains recovery and prevents deletion", async variant => {
+  const h = harness(), id = randomUUID(), nonce = randomUUID();
+  const path = `/validation-bucket/test-prefix/${id}/`;
+  try {
+    await h.store.reserve(id, nonce);
+    await h.store.put(id, variant, Buffer.from("fixture"));
+    const marker = h.objects.get(path + "reservation.json")!;
+    h.objects.delete(path + "reservation.json");
+    await expect(h.store.reconcileReservation(id)).rejects.toMatchObject({ code: "R2_RECONCILIATION_FAILED" });
+    await expect(h.store.remove(id)).rejects.toMatchObject({ code: "RESERVATION_PROOF_UNAVAILABLE" });
+    expect(h.objects.has(path + variant + ".webp")).toBe(true);
+    expect(h.calls.some(call => call.method === "DELETE")).toBe(false);
+
+    h.objects.set(path + "reservation.json", marker);
+    await expect(h.store.reconcileReservation(id)).resolves.toBe("OWNED");
+    await h.store.remove(id);
+    expect(h.objects.size).toBe(0);
+  } finally { h.client.destroy(); }
+});
+
+test("missing reservation with an ambiguous variant HEAD retains proof without deletion", async () => {
+  const h = harness(), id = randomUUID();
+  const path = `/validation-bucket/test-prefix/${id}/`;
+  try {
+    h.store.restoreReservation(id, randomUUID());
+    h.denyHead("thumbnail.webp");
+    await expect(h.store.reconcileReservation(id)).rejects.toMatchObject({ code: "R2_RECONCILIATION_FAILED" });
+    await expect(h.store.reconcileReservation(id)).rejects.toMatchObject({ code: "R2_RECONCILIATION_FAILED" });
+    expect(h.calls.map(call => call.path).sort()).toEqual([
+      path + "display.webp", path + "display.webp",
+      path + "reservation.json", path + "reservation.json",
+      path + "thumbnail.webp", path + "thumbnail.webp",
+    ]);
+    expect(h.calls.every(call => call.method === "HEAD")).toBe(true);
   } finally { h.client.destroy(); }
 });
 
@@ -140,6 +221,16 @@ test("R2 adapter integrates with processing compensation and reports failed clea
     await expect(processAndStoreImage(image, options, failed.store, true)).rejects.toMatchObject({ code: "IMAGE_STORAGE_CLEANUP_REQUIRED" });
     expect(failed.objects.size).toBe(2);
   } finally { failed.client.destroy(); }
+});
+test("an unknown derivative PUT outcome is held for reconciliation without deleting", async () => {
+  const h = harness(); h.loseVariantAck();
+  const options = { maxInputBytes: 100000, maxInputPixels: 10000, displayMaxEdge: 20, thumbnailMaxEdge: 10, quality: 85, timeoutSeconds: 5 };
+  const input = await sharp({ create: { width: 20, height: 20, channels: 3, background: "red" } }).png().toBuffer();
+  try {
+    await expect(processAndStoreImage(input, options, h.store, true)).rejects.toMatchObject({ code: "IMAGE_RESERVATION_UNCONFIRMED", cleanupAssetIds: [] });
+    expect(h.calls.some(call => call.method === "DELETE")).toBe(false);
+    expect(h.objects.size).toBe(3);
+  } finally { h.client.destroy(); }
 });
 test("signed read URLs are scoped and do not make network requests", async () => {
   const h = harness(); const id = randomUUID();

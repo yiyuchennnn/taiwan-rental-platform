@@ -1,5 +1,5 @@
 import { expect,test } from 'vitest';
-import { feeItemSchema } from '../src/modules/listings/input-rules.js';
+import { currentFeeItemsSchema, feeItemSchema } from '../src/modules/listings/input-rules.js';
 import { summarizeRentalFees } from '../src/modules/listings/fee-summary.js';
 const noDeposit={mode:'NONE',amount:null,months:null};
 const fee=(value:unknown)=>feeItemSchema.parse(value);
@@ -11,6 +11,19 @@ test('R03 example, optional parking, deposit and one-time service stay separate'
  const summary=summarizeRentalFees(20000,fees,[{kind:'ELECTRICITY',mode:'BY_BILL',source:'台電'}],{mode:'MONTHS',amount:null,months:1.5});
  expect(summary.fixedMonthlyTotal).toBe(23000);expect(summary.depositAmount).toBe(30000);
  expect(summary.oneTimeFees[0]?.amount).toBe(10000);expect(summary.optionalFeeIndexes).toEqual([2]);expect(summary.guaranteedMoveInTotal).toBeNull();
+ expect(summary.serviceFee).toEqual({mode:'HALF_MONTH',amount:10000,index:3,payee:'房仲',paymentTiming:'簽約時'});
+});
+
+test('new service fee inputs allow only one no-fee or half-month choice', () => {
+ const noFee = { kind: 'SERVICE', label: '服務費', mode: 'NONE', required: true };
+ const half = { ...noFee, mode: 'PERCENT', percentage: 50, frequency: 'ONCE' };
+ expect(currentFeeItemsSchema.safeParse([noFee]).success).toBe(true);
+ expect(currentFeeItemsSchema.safeParse([half]).success).toBe(true);
+ for (const invalid of [
+   [{ ...noFee, mode: 'FIXED', amount: 5000, frequency: 'ONCE' }],
+   [{ ...half, percentage: 12.25 }], [{ ...half, amount: 10000 }],
+   [{ ...half, required: false }], [{ ...half, frequency: 'MONTHLY' }], [noFee, half],
+ ]) expect(currentFeeItemsSchema.safeParse(invalid).success).toBe(false);
 });
 test('sum annual fractions before rounding once; fixed utilities included',()=>{
  const fees=Array.from({length:6},()=>fee({kind:'OTHER',label:'年費',mode:'FIXED',amount:1,frequency:'YEARLY',required:true}));
