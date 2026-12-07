@@ -13,6 +13,7 @@ import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { beforeAll, afterAll, expect, test } from "vitest";
 import { createAuthRouter } from "../src/modules/auth/auth.router-factory.js";
+import { createAuthService } from "../src/modules/auth/auth.service.js";
 import { createSessionService, sessionLifetimeSeconds } from "../src/modules/auth/session.service.js";
 import { requireAuth } from "../src/modules/auth/require-auth.js";
 import { requireListingOwner } from "../src/modules/listings/require-listing-owner.js";
@@ -20,6 +21,7 @@ import { createDraftRouter } from "../src/modules/listings/draft.routes.js";
 import { createDraftService } from "../src/modules/listings/draft.service.js";
 import { resolveCurrentEntitlement } from "../src/modules/entitlements/entitlement.service.js";
 import { planCatalog } from "../src/modules/entitlements/plan-catalog.js";
+import { parseStagingConnection, resetPublisherPassword, stagingDatabaseName } from "../scripts/reset-staging-publisher-password.js";
 
 // Dedicated disposable Unix-socket cluster. Never read .env or DATABASE_URL.
 const root = mkdtempSync(join(tmpdir(), "rental-auth-"));
@@ -34,18 +36,21 @@ let ownerToken: string;
 let otherToken: string;
 const run = (name: string, args: string[]) => execFileSync(name, args, { stdio: "pipe" });
 
+async function migrate(db: Client) {
+  const migrations = fileURLToPath(new URL("../prisma/migrations/", import.meta.url));
+  for (const dir of readdirSync(migrations).filter(name => /^\d/.test(name)).sort()) {
+    await db.query(readFileSync(join(migrations, dir, "migration.sql"), "utf8"));
+  }
+}
+
 beforeAll(async () => {
   run("initdb", ["-D", join(root, "pg"), "-A", "trust", "-U", "postgres", "--no-locale", "-E", "UTF8"]);
   run("pg_ctl", ["-D", join(root, "pg"), "-l", join(root, "server.log"), "-o", `-F -k ${root} -c listen_addresses=''`, "-w", "start"]);
   started = true;
   const db = new Client({ host: root, database: "postgres", user: "postgres" });
   await db.connect();
-  try {
-    const migrations = fileURLToPath(new URL("../prisma/migrations/", import.meta.url));
-    for (const dir of readdirSync(migrations).filter(name => /^\d/.test(name)).sort()) {
-      await db.query(readFileSync(join(migrations, dir, "migration.sql"), "utf8"));
-    }
-  } finally { await db.end(); }
+  try { await migrate(db); }
+  finally { await db.end(); }
   orm = new PrismaClient({ adapter: new PrismaPg({ host: root, database: "postgres", user: "postgres" }) });
   await orm.city.createMany({ data: [{ code: "66", name: "測試臺中" }, { code: "63", name: "測試臺北" }] });
   await orm.district.createMany({ data: [
@@ -109,6 +114,65 @@ test("wrong password and unknown email do not create sessions", async () => {
   }
   expect(await orm.authSession.count()).toBe(before);
 });
+
+test("staging reset accepts only the matching Render database and validates TLS", () => {
+  const id = "dpg-isolated-a";
+  const url = `postgresql://demo:example%40only@${id}.oregon-postgres.render.com/${stagingDatabaseName}`;
+  expect(parseStagingConnection(id, `${url}?sslmode=require`)).toMatchObject({
+    host: `${id}.oregon-postgres.render.com`, password: "example@only", database: stagingDatabaseName,
+    ssl: { rejectUnauthorized: true, servername: `${id}.oregon-postgres.render.com` },
+  });
+  for (const invalid of [url.replace(id, "dpg-elsewhere-a"), url.replace(stagingDatabaseName, "production"),
+    url.replace(".render.com", ".render.com.example.invalid"), `${url}?sslmode=disable`]) {
+    expect(() => parseStagingConnection(id, invalid)).toThrow(/External Database URL/);
+  }
+});
+
+test("resetting the original staging member keeps its draft and invalidates old and racing logins", async () => {
+  const pg = { host: root, user: "postgres" };
+  const admin = new Client({ ...pg, database: "postgres" });
+  await admin.connect();
+  try { await admin.query(`CREATE DATABASE ${stagingDatabaseName}`); }
+  finally { await admin.end(); }
+  const connection = { ...pg, database: stagingDatabaseName };
+  const db = new Client(connection);
+  await db.connect();
+  const prisma = new PrismaClient({ adapter: new PrismaPg(connection) });
+  try {
+    await migrate(db);
+    const members = express();
+    members.use(express.json());
+    members.use("/auth", createAuthRouter(prisma, 3600));
+    const http = request(members);
+    const original = { email: "isolated-reset@example.test", password };
+    const other = { email: "another-reset@example.test", password };
+    const owner = (await http.post("/auth/register").send(original).expect(201)).body.data.user;
+    await http.post("/auth/register").send(other).expect(201);
+    const draft = await prisma.listing.create({ data: { title: "123", publisherId: owner.id, revision: 5 } });
+    const loginToken = async (credentials: typeof original) =>
+      (await http.post("/auth/login").send(credentials).expect(200)).body.data.accessToken as string;
+    const oldToken = await loginToken(original);
+    const foreignToken = await loginToken(other);
+    const { checkedPasswordHash } = await createAuthService(prisma).loginUser(original);
+    const reset = { email: original.email, draftTitle: draft.title!, password: "ReplacementTestOnly123!" };
+
+    await expect(resetPublisherPassword(db, { ...reset, email: other.email })).rejects.toThrow(/找不到這個草稿/);
+    await http.get("/auth/me").set("Authorization", `Bearer ${oldToken}`).expect(200);
+    expect(await resetPublisherPassword(db, reset)).toEqual({ revokedSessions: 1 });
+    await http.post("/auth/login").send(original).expect(401);
+    await expect(createSessionService(prisma, 3600).create(owner.id, checkedPasswordHash)).rejects.toThrow();
+    await http.get("/auth/me").set("Authorization", `Bearer ${oldToken}`).expect(401);
+    await http.get("/auth/me").set("Authorization", `Bearer ${foreignToken}`).expect(200);
+    const newToken = await loginToken({ ...original, password: reset.password });
+    const signedIn = await http.get("/auth/me").set("Authorization", `Bearer ${newToken}`).expect(200);
+    expect(signedIn.body.data.user).toEqual(owner);
+    expect(await prisma.listing.findUniqueOrThrow({ where: { id: draft.id } })).toEqual(draft);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: owner.id } })).accountRevision).toBe(1);
+  } finally {
+    try { await prisma.$disconnect(); }
+    finally { await db.end(); }
+  }
+}, 30_000);
 test("logout revokes the current token without logging out other sessions", async () => {
   const fresh = (await request(app).post("/api/v1/auth/login").send({ email: "owner@example.test", password }).expect(200)).body.data.accessToken;
   await request(app).post("/api/v1/auth/logout").set("Authorization", `Bearer ${fresh}`).expect(204);

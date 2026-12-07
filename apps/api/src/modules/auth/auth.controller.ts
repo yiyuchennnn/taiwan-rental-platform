@@ -29,8 +29,8 @@ export function createAuthControllers(auth: ReturnType<typeof createAuthService>
       res.status(201).json({ data: { user } });
     }),
     login: endpoint(async (req, res) => {
-      const user = await auth.loginUser(req.body);
-      const session = await sessions.create(user.id);
+      const { user, checkedPasswordHash } = await auth.loginUser(req.body);
+      const session = await sessions.create(user.id, checkedPasswordHash);
       if (sendSession) { sendSession(res, user, session); return; }
       // No Cookie or client-selected user ID is accepted as authentication.
       res.status(200).json({ data: { user, accessToken: session.token, tokenType: "Bearer", expiresAt: session.expiresAt } });

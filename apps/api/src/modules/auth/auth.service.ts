@@ -108,13 +108,11 @@ export function createAuthService(prisma: PrismaClient) {
     if (!isPasswordValid) {
       throw new InvalidCredentialsError();
     }
-    // 6. 登入成功，不回傳密碼雜湊
+    // Keep the checked hash separate from the public user response. The session
+    // service compares it under the account lock before issuing a session.
     return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-      createdAt: user.createdAt,
+      user: { id: user.id, email: user.email, name: user.name, role: user.role, createdAt: user.createdAt },
+      checkedPasswordHash: user.passwordHash,
     };
   }
 

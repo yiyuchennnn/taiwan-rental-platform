@@ -17,16 +17,18 @@ export function sessionLifetimeSeconds(value = process.env.SESSION_TTL_SECONDS):
 export function createSessionService(db: PrismaClient, ttlSeconds: number) {
   if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) throw new Error("Invalid session lifetime");
   return {
-    async create(userId: string) {
+    async create(userId: string, checkedPasswordHash?: string) {
       const token = randomBytes(32).toString("base64url");
       const createdAt = new Date();
       const expiresAt = new Date(createdAt.getTime() + ttlSeconds * 1000);
       if (!Number.isFinite(expiresAt.getTime())) throw new Error("Invalid session expiry");
       const session = await db.$transaction(async tx => {
-        // Serialize issuance with account-state updates; do not issue to disabled accounts.
+        // Serialize issuance with account-state changes and password resets.
         await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
-        const user = await tx.user.findUnique({ where: { id: userId }, select: { isActive: true } });
-        if (!user?.isActive) throw new InvalidCredentialsError();
+        const user = await tx.user.findUnique({ where: { id: userId }, select: { isActive: true, passwordHash: true } });
+        if (!user?.isActive || (checkedPasswordHash !== undefined && user.passwordHash !== checkedPasswordHash)) {
+          throw new InvalidCredentialsError();
+        }
         return tx.authSession.create({ data: { userId, tokenHash: hash(token), createdAt, expiresAt }, select: { expiresAt: true } });
       });
       return { token, expiresAt: session.expiresAt };
