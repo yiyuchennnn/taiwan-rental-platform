@@ -191,7 +191,9 @@ test("staging recovery preserves the original draft and a separate confirmed pur
 
     const picture = await prisma.listingMedia.create({ data: { listingId: draft.id, url: "private:isolated-photo" } });
     await expect(clearStagingTestAccount(db, original.email, "123")).rejects.toThrow(/房源照片引用/);
+    await expect(clearStagingTestAccount(db, original.email, "")).rejects.toThrow(/房源照片引用/);
     await prisma.listingMedia.delete({ where: { id: picture.id } });
+    await expect(clearStagingTestAccount(db, original.email, "different-title")).rejects.toThrow(/找不到指定草稿/);
     const preview = await clearStagingTestAccount(db, original.email, "123");
     expect(preview).toMatchObject({ drafts: 1, deleted: false });
     expect(preview.receipt).toMatch(/^[a-f0-9]{64}$/);
@@ -209,6 +211,15 @@ test("staging recovery preserves the original draft and a separate confirmed pur
     expect(await prisma.listing.count({ where: { publisherId: replacement.id } })).toBe(0);
     await prisma.listing.create({ data: { title: "123", publisherId: replacement.id } });
     await expect(clearStagingTestAccount(db, original.email, "123", current.receipt)).rejects.toThrow(/帳號或草稿已變更/);
+
+    const empty = { email: "no-staging-drafts@example.test", password };
+    const emptyMember = (await http.post("/auth/register").send(empty).expect(201)).body.data.user;
+    const emptyPlan = await clearStagingTestAccount(db, empty.email, "");
+    expect(emptyPlan).toMatchObject({ drafts: 0, deleted: false });
+    expect(emptyPlan.receipt).toMatch(/^[a-f0-9]{64}$/);
+    expect(await clearStagingTestAccount(db, empty.email, "", emptyPlan.receipt)).toEqual({ drafts: 0, deleted: true });
+    const newMember = (await http.post("/auth/register").send(empty).expect(201)).body.data.user;
+    expect(newMember.id).not.toBe(emptyMember.id);
   } finally {
     try { await prisma.$disconnect(); }
     finally { await db.end(); }

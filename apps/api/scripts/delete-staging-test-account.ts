@@ -14,11 +14,11 @@ const reasons: Record<string, string> = {
   entitlements: "有註冊以外的會員權益",
 };
 
-/** Removes only a disposable staging account with a known private draft and no external work remaining. */
+/** Removes only a disposable staging account with no external work remaining. */
 export async function clearStagingTestAccount(client: Client, email: string, expectedDraft: string, expectedPlan?: string) {
   const member = registerSchema.shape.email.safeParse(email);
   const title = expectedDraft.trim();
-  if (!member.success || !title || title.length > 320) throw new AccountRemovalError("請核對原註冊 Email 與草稿名稱。");
+  if (!member.success || title.length > 320) throw new AccountRemovalError("請核對原註冊 Email 與選填的草稿名稱。");
   const { rows: [database] } = await client.query<{ name: string }>("SELECT current_database() AS name");
   if (database?.name !== stagingDatabaseName) throw new AccountRemovalError("資料庫名稱與信安預備庫不符。");
 
@@ -40,7 +40,7 @@ export async function clearStagingTestAccount(client: Client, email: string, exp
         AND "publishedAt" IS NULL AND "propertyId" IS NULL) AS disposable
       FROM public."Listing" WHERE "publisherId" = $1 ORDER BY id FOR UPDATE
     `, [user.id]);
-    if (!drafts.some(draft => draft.title === title)) throw new AccountRemovalError("此帳號找不到指定草稿。請核對原 Email 和草稿名稱。");
+    if (title && !drafts.some(draft => draft.title === title)) throw new AccountRemovalError("此帳號找不到指定草稿。請核對原 Email 和草稿名稱。");
     if (drafts.some(draft => !draft.disposable)) throw new AccountRemovalError("帳號含非單純測試草稿，請先確認這些房源的保存責任。");
     const listingIds = drafts.map(draft => draft.id);
     const keys = [user.id, listingIds];
@@ -95,7 +95,7 @@ export async function clearStagingTestAccount(client: Client, email: string, exp
 async function run() {
   const [action, draftTitle, receipt] = process.argv.slice(2);
   const preview = action === "preview" && receipt === undefined;
-  if (!draftTitle || (!preview && !(action === "delete" && receipt && /^[a-f0-9]{64}$/.test(receipt)))) {
+  if (draftTitle === undefined || (!preview && !(action === "delete" && receipt && /^[a-f0-9]{64}$/.test(receipt)))) {
     throw new AccountRemovalError("請從清除流程的終端機指令啟動。");
   }
   const chunks: Buffer[] = [];
