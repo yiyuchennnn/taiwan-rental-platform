@@ -1,4 +1,4 @@
-import { deepStrictEqual, equal, ok } from "node:assert/strict";
+import { deepStrictEqual, equal, match, ok } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -12,7 +12,12 @@ import type { Express } from "express";
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { Client } from "pg";
+import sharp from "sharp";
 import { createApp } from "../src/app-factory.js";
+import { publicListingSchema } from "../src/modules/listings/public-listing.schema.js";
+import type { PublicationEvidenceReader } from "../src/modules/listings/publication-evidence.js";
+import { publicSearchResponseSchema } from "../src/modules/listings/public-search.schema.js";
+import type { MediaDependencies } from "../src/modules/media/draft-media.service.js";
 
 const baselineMigration = "20261112000000_content_commands";
 const baselineRevision = "c170874";
@@ -29,6 +34,15 @@ const publishedId = "30b71cd5-237c-47fa-bfa2-fa033cdc187f";
 const token = randomBytes(32).toString("base64url");
 const tokenHash = createHash("sha256").update(token).digest("hex");
 const auth = { Authorization: `Bearer ${token}` };
+const gate = { "X-Staging-Access": randomBytes(32).toString("base64url") };
+const workloadCity = "REV";
+const workloadDistricts = ["01", "02", "03"];
+const workloadListings = 72;
+const imageSlots = 3;
+const pageSize = 8;
+const privateAddress = "ISOLATED_PRIVATE_ADDRESS";
+const privateWorkTitle = "ISOLATED_PRIVATE_WORK_TITLE";
+const contactPhone = "0000000000";
 const fixedNow = "2026-12-04T00:00:00.000Z";
 
 const root = mkdtempSync("/tmp/rental-restore-");
@@ -149,9 +163,115 @@ async function seed(db: Client) {
 async function migratedFacts(db: Client) {
   const accounts = await db.query(`SELECT id, "accountState" AS state, "isActive" AS active FROM "User" ORDER BY id`);
   deepStrictEqual(accounts.rows, [{ id: owner, state: "ACTIVE", active: true }, { id: pausedOwner, state: "RESTRICTED", active: false }]);
-  const media = await db.query(`SELECT id, "formalBytes" AS bytes FROM "MediaUpload" ORDER BY id`);
+  const media = await db.query(`SELECT id, "formalBytes" AS bytes FROM "MediaUpload" WHERE id IN ('image-proven', 'image-unknown') ORDER BY id`);
   deepStrictEqual(media.rows, [{ id: "image-proven", bytes: "1000" }, { id: "image-unknown", bytes: null }]);
   equal((await db.query(`SELECT count(*)::int AS n FROM "ListingMedia" WHERE "listingId" = $1`, [legacyDraft])).rows[0].n, 2);
+}
+
+async function createWorkload() {
+  const variants = {
+    display: await sharp({ create: { width: 960, height: 640, channels: 3, background: "#366758" } }).webp().toBuffer(),
+    thumbnail: await sharp({ create: { width: 360, height: 240, channels: 3, background: "#6d9b82" } }).webp().toBuffer(),
+  };
+  const entries = Array.from({ length: workloadListings }, (_, index) => {
+    const publicId = index === 0 ? publishedId : randomUUID();
+    const listingId = index === 0 ? sensitive : randomUUID();
+    const media = Array.from({ length: imageSlots }, () => ({ id: randomUUID(), assetId: randomUUID() }));
+    const snapshot = publicListingSchema.parse({
+      publicId, revision: 1, publicationHistory: "KNOWN", firstPublishedAt: fixedNow,
+      title: `隔離演練房源 ${String(index + 1).padStart(2, "0")}`,
+      description: "合成資料，用於多房源的隔離維運演練。",
+      rentalType: "ENTIRE_HOME", buildingType: "APARTMENT", rent: 12_000 + index * 100,
+      feeSummary: null, contactName: "演練聯絡人", contactPhone, contactLine: null,
+      cityCode: workloadCity, districtCode: workloadDistricts[index % workloadDistricts.length],
+      images: media.map(({ id }, slot) => ({
+        id, isCover: slot === 0,
+        displayPath: `/api/v1/listings/${publicId}/images/${id}/display`,
+        thumbnailPath: `/api/v1/listings/${publicId}/images/${id}/thumbnail`,
+      })),
+    });
+    return { listingId, media, snapshot };
+  });
+  const listingIds = new Map<string, string>(entries.map(({ listingId, snapshot }) => [listingId, snapshot.publicId]));
+  const assetIds = new Set<string>(entries.flatMap(({ media }) => media.map(({ assetId }) => assetId)));
+  const immutable = () => { throw new Error("Synthetic workload store is read-only"); };
+  const media: MediaDependencies = {
+    namespace,
+    createStore: () => ({
+      reserve: immutable, put: immutable, restoreReservation: immutable, reconcileReservation: immutable, remove: immutable,
+      async read(id, variant) {
+        if (!assetIds.has(id)) throw new Error("Asset not in the synthetic workload");
+        return Buffer.from(variants[variant]);
+      },
+    }),
+    leaseMs: 5_000,
+    options: { maxInputBytes: 1_000_000, maxInputPixels: 1_000_000, displayMaxEdge: 960, thumbnailMaxEdge: 360, quality: 82, timeoutSeconds: 5 },
+  };
+  // Scoped synthetic proof for read-path load only, alongside the normal public guard.
+  const evidence: PublicationEvidenceReader = async (_tx, row) => row.publisherId === owner && row.revision === 1 &&
+    listingIds.get(row.id) === row.publicId && row.contactPhone === contactPhone ? {
+      revision: row.revision, sourceReference: "ISOLATED_WORKLOAD_ONLY", validUntil: null,
+      verifiedChannels: { phone: true, line: false },
+      checks: { identity: true, contactControl: true, address: true, privacy: true, duplicateUnit: true,
+        imageRightsAndAssets: true, capacityAccounting: true, accountAndEntitlementLifecycle: true },
+    } : null;
+  return { entries, variants, assetIds, media, evidence };
+}
+
+type Workload = Awaited<ReturnType<typeof createWorkload>>;
+
+async function seedWorkload(db: Client, { entries, variants }: Workload) {
+  const formalBytes = variants.display.length + variants.thumbnail.length;
+  await db.query("BEGIN");
+  try {
+    for (const code of workloadDistricts) {
+      await db.query(`INSERT INTO "District" (code, name, "cityCode") VALUES ($1, $2, $3)`,
+        [code, `隔離行政區 ${code}`, workloadCity]);
+    }
+    for (const { listingId, snapshot, media } of entries) {
+      await db.query(`INSERT INTO "Listing" (id, "publisherId", status, title, "publicId", "updatedAt", "firstPublishedAt",
+        "publicationHistory", "contactPhone") VALUES ($1, $2, 'PUBLISHED', $3, $4, now(), $5, 'KNOWN', $6)
+        ON CONFLICT (id) DO UPDATE SET title = excluded.title, "firstPublishedAt" = excluded."firstPublishedAt",
+          "publicationHistory" = excluded."publicationHistory", "contactPhone" = excluded."contactPhone"`,
+        [listingId, owner, privateWorkTitle, snapshot.publicId, fixedNow, contactPhone]);
+      await db.query(`INSERT INTO "DraftAddress" ("listingId", "cityCode", "districtCode", "addressLine", "updatedAt")
+        VALUES ($1, $2, $3, $4, now())`, [listingId, workloadCity, snapshot.districtCode, privateAddress]);
+      await db.query(`INSERT INTO "ListingPublication" ("listingId", "publicId", revision, snapshot, "updatedAt")
+        VALUES ($1, $2, $3, $4::jsonb, now()) ON CONFLICT ("listingId") DO UPDATE SET snapshot = excluded.snapshot`,
+        [listingId, snapshot.publicId, snapshot.revision, JSON.stringify(snapshot)]);
+      for (const [sortOrder, { id, assetId }] of media.entries()) {
+        const locator = `private:fixture/${assetId}`;
+        await db.query(`INSERT INTO "MediaAsset" (id, "displayUrl", "thumbnailUrl", "displayBytes", "thumbnailBytes", "gpsRemovedAt")
+          VALUES ($1, $2, $3, $4, $5, now())`,
+          [assetId, `${locator}/display`, `${locator}/thumbnail`, variants.display.length, variants.thumbnail.length]);
+        await db.query(`INSERT INTO "MediaUpload" (id,"ownerId","requestKey","inputDigest","listingId",nonce,namespace,state,
+          "reservedBytes", "formalBytes", "leaseUntil", "rightsConfirmedAt", "updatedAt")
+          VALUES ($1, $2, $1, 'fixture', $3, $1, $4, 'ATTACHED', $5, $5, now(), now(), now())`,
+          [assetId, owner, listingId, namespace, formalBytes]);
+        await db.query(`INSERT INTO "ListingMedia" (id, "listingId", "assetId", url, "sortOrder", "isCover")
+          VALUES ($1, $2, $3, $4, $5, $6)`, [id, listingId, assetId, `${locator}/display`, sortOrder, sortOrder === 0]);
+      }
+    }
+    await db.query("COMMIT");
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
+  }
+}
+
+async function verifyRestoredWorkload(db: Client, { entries, assetIds, variants }: Workload) {
+  const references = (await db.query(`SELECT media.id, media."listingId", upload.id AS "assetId", media."sortOrder", media."isCover"
+    FROM "ListingMedia" media JOIN "MediaAsset" asset ON asset.id = media."assetId"
+    JOIN "MediaUpload" upload ON upload.id = asset.id AND upload."listingId" = media."listingId"
+    WHERE upload.id = ANY($1::text[]) AND upload.namespace = $2 AND upload.state = 'ATTACHED'
+      AND asset."displayBytes" = $3 AND asset."thumbnailBytes" = $4 AND upload."formalBytes" = $3::bigint + $4::bigint`,
+    [[...assetIds], namespace, variants.display.length, variants.thumbnail.length])).rows;
+  const expected = new Map(entries.flatMap(({ listingId, media }) => media.map(({ id, assetId }, sortOrder) =>
+    [id, { id, listingId, assetId, sortOrder, isCover: sortOrder === 0 }])));
+  deepStrictEqual(new Map(references.map(reference => [reference.id, reference])), expected);
+  const count = (await db.query(`SELECT count(*)::int AS count FROM "ListingPublication" WHERE snapshot->>'cityCode' = $1`,
+    [workloadCity])).rows[0].count;
+  equal(count, entries.length);
 }
 
 async function protection(db: Client) {
@@ -179,15 +299,19 @@ async function applyRecoveryFixture(db: Client) {
   }
 }
 
-async function startApp(app: Express): Promise<{ server: Server; base: string }> {
-  const server = createServer(app);
+async function startApp(build: (origin: string) => Express): Promise<{ server: Server; base: string; origin: string }> {
+  let app: Express;
+  const server = createServer((req, res) => app(req, res));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing loopback listener");
-  return { server, base: `http://127.0.0.1:${address.port}/api/v1` };
+  const origin = `http://127.0.0.1:${address.port}`;
+  try { app = build(origin); }
+  catch (error) { await closeApp(server); throw error; }
+  return { server, base: `${origin}/api/v1`, origin };
 }
 
 async function closeApp(server: Server | undefined) {
@@ -204,7 +328,7 @@ async function previousSmoke(database: string, paths: ReturnType<typeof buildPre
   try {
     // This is the compiled previous factory with its own generated schema.
     // Disabled providers prevent the old application from touching external state.
-    const app = await startApp(createPreviousApp(prisma));
+    const app = await startApp(() => createPreviousApp(prisma));
     server = app.server;
     const request = (path: string, options: RequestInit = {}) =>
       fetch(app.base + path, { ...options, signal: AbortSignal.timeout(5000) });
@@ -231,52 +355,162 @@ async function previousSmoke(database: string, paths: ReturnType<typeof buildPre
   }
 }
 
-async function smoke(database: string, load: boolean) {
+async function withWorkloadApp<T>(database: string, workload: Workload, task: (request: RequestWorkload) => Promise<T>) {
   const prisma = new PrismaClient({ adapter: new PrismaPg(connection(database)) });
   let server: Server | undefined;
   try {
-    // No provider SDK, account policy, storage credentials or publication evidence.
-    const app = await startApp(createApp(prisma, undefined, undefined, { searchCursorSecret: Buffer.alloc(32, 7) }));
-    server = app.server;
-    const request = (path: string, headers?: Record<string, string>) => fetch(app.base + path, {
-      headers, signal: AbortSignal.timeout(5_000),
-    });
-    const readiness = await request("/readiness");
-    equal(readiness.status, 200);
-    equal((await readiness.json()).data.capabilities.publication, false);
-    if (!load) {
-      const privateRequest = await request("/me/listings/" + legacyDraft, auth);
-      equal(privateRequest.status, 401);
-      await privateRequest.arrayBuffer();
-      const withdrawn = await request("/listings/" + publishedId);
-      equal(withdrawn.status, 404);
-      await withdrawn.arrayBuffer();
-      return;
-    }
-
-    const samples: number[] = [];
-    const report = new Map<string, number>();
-    await Promise.all(Array.from({ length: 8 }, async (_, lane) => {
-      for (let i = 0; i < 10; i++) {
-        const privateRead = (lane + i) % 2 === 0;
-        const start = performance.now();
-        const resp = await request(privateRead ? "/me/listings/" + legacyDraft : "/listings?cityCode=OPS", privateRead ? auth : undefined);
-        const body = await resp.json();
-        equal(resp.status, 200);
-        if (privateRead) equal(body.data.listing.id, legacyDraft);
-        else deepStrictEqual(body.data.items, []);
-        const label = privateRead ? "authenticated_draft" : "public_empty_search";
-        report.set(label, (report.get(label) ?? 0) + 1);
-        samples.push(performance.now() - start);
-      }
+    const app = await startApp(origin => createApp(prisma, workload.media, workload.evidence, {
+      searchCursorSecret: Buffer.alloc(32, 7),
+      web: { origin, staging: true, stagingAccessPassword: gate["X-Staging-Access"] },
     }));
-    samples.sort((a, b) => a - b);
-    return { sampleCount: samples.length, concurrency: 8, routes: Object.fromEntries(report), p95Ms: Math.round(samples[Math.ceil(samples.length * 0.95) - 1]!), p99Ms: Math.round(samples[Math.ceil(samples.length * 0.99) - 1]!) };
+    server = app.server;
+    const request: RequestWorkload = (path, headers = gate) => {
+      const url = new URL(path, app.origin);
+      equal(url.origin, app.origin, "Workload must remain on the isolated loopback server");
+      return fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(5_000) });
+    };
+    const readiness = await request("/api/v1/readiness");
+    equal(readiness.status, 200);
+    deepStrictEqual((await readiness.json()).data.capabilities, { draftCommands: true, imageUpload: false, publication: false });
+    return await task(request);
   } finally {
     try {
       await closeApp(server);
     } finally { await prisma.$disconnect(); }
   }
+}
+
+type RequestWorkload = (path: string, headers?: Record<string, string>) => Promise<Response>;
+type Entry = Workload["entries"][number];
+const searchPath = `/api/v1/listings?cityCode=${workloadCity}&sort=RENT_ASC&limit=${pageSize}`;
+const htmlSearchPath = searchPath.replace("/api/v1/listings?", "/search?");
+
+async function verifySearch(request: RequestWorkload, path: string, entries: Entry[]) {
+  const response = await request(path);
+  equal(response.status, 200, path);
+  equal(response.headers.get("cache-control"), "no-store");
+  const raw = await response.json();
+  const { data } = publicSearchResponseSchema.parse(raw);
+  deepStrictEqual(data.items, entries.map(({ snapshot }) => snapshot));
+  equal(data.page.returnedCount, entries.length);
+  ok(!JSON.stringify(raw).includes(privateAddress));
+  return data.nextCursor;
+}
+
+async function verifyDetail(request: RequestWorkload, { snapshot }: Entry) {
+  const path = `/api/v1/listings/${snapshot.publicId}`;
+  const response = await request(path);
+  equal(response.status, 200, path);
+  equal(response.headers.get("cache-control"), "no-store");
+  const raw = await response.json();
+  deepStrictEqual(publicListingSchema.parse(raw.data.listing), snapshot);
+  ok(!JSON.stringify(raw).includes(privateAddress));
+}
+
+async function verifyImage(request: RequestWorkload, entry: Entry, variant: keyof Workload["variants"], variants: Workload["variants"]) {
+  const path = entry.snapshot.images[0][`${variant}Path`];
+  const response = await request(path);
+  equal(response.status, 200, path);
+  equal(response.headers.get("content-type"), "image/webp");
+  equal(response.headers.get("cache-control"), "no-store");
+  deepStrictEqual(Buffer.from(await response.arrayBuffer()), variants[variant]);
+}
+
+async function readHtml(request: RequestWorkload, path: string) {
+  const response = await request(path);
+  equal(response.status, 200, path);
+  match(response.headers.get("content-type") ?? "", /^text\/html/);
+  const html = await response.text();
+  ok(html.includes('content="noindex,nofollow"'));
+  ok(!html.includes(privateAddress) && !html.includes(privateWorkTitle));
+  return html;
+}
+
+function latency(samples: number[]) {
+  const ranked = [...samples].sort((a, b) => a - b);
+  const percentile = (p: number) => Math.round(ranked[Math.ceil(ranked.length * p) - 1]);
+  return { requests: ranked.length, p50Ms: percentile(0.50), p95Ms: percentile(0.95), p99Ms: percentile(0.99) };
+}
+
+async function runWorkload(database: string, workload: Workload) {
+  const { entries, variants } = workload;
+  const firstPage = entries.slice(0, pageSize);
+  const concurrency = 8;
+  const rounds = 5;
+  return withWorkloadApp(database, workload, async request => {
+    const denied = await request(htmlSearchPath, {});
+    equal(denied.status, 401);
+    equal((await denied.json()).error.code, "STAGING_ACCESS_REQUIRED");
+    const next = await verifySearch(request, searchPath, firstPage);
+    ok(next, "Populated search must return a continuation");
+    await verifySearch(request, `${searchPath}&cursor=${encodeURIComponent(next)}`, entries.slice(pageSize, 2 * pageSize));
+    const district = workloadDistricts[1];
+    const maxRent = 13_000;
+    const filteredPage = entries.filter(({ snapshot }) => snapshot.districtCode === district && snapshot.rent <= maxRent);
+    ok(filteredPage.length > 0 && filteredPage.length < pageSize);
+    equal(await verifySearch(request, `${searchPath}&districtCode=${district}&rentMax=${maxRent}`, filteredPage), null);
+    const routes = [
+      { name: "authenticated_draft", run: async () => {
+        const response = await request(`/api/v1/me/listings/${legacyDraft}`, { ...gate, ...auth });
+        equal(response.status, 200);
+        equal((await response.json()).data.listing.id, legacyDraft);
+      } },
+      { name: "populated_search_api", run: () => verifySearch(request, searchPath, firstPage) },
+      { name: "populated_search_html", run: async () => {
+        const html = await readHtml(request, htmlSearchPath);
+        for (const { snapshot } of firstPage) ok(html.includes(snapshot.title));
+        ok(!html.includes(entries[pageSize].snapshot.title));
+      } },
+      { name: "listing_detail_api", run: (entry: Entry) => verifyDetail(request, entry) },
+      { name: "listing_detail_html", run: async ({ snapshot }: Entry) => {
+        const html = await readHtml(request, `/listings/${snapshot.publicId}`);
+        ok(html.includes(snapshot.title) && html.includes(snapshot.images[0].displayPath));
+      } },
+      { name: "cover_display", run: (entry: Entry) => verifyImage(request, entry, "display", variants) },
+      { name: "cover_thumbnail", run: (entry: Entry) => verifyImage(request, entry, "thumbnail", variants) },
+    ].map(route => ({ ...route, samples: [] as number[] }));
+    const requestsPerLane = routes.length * rounds;
+    const measuredStarted = performance.now();
+    await Promise.all(Array.from({ length: concurrency }, async (_, lane) => {
+      for (let index = 0; index < requestsPerLane; index++) {
+        const route = routes[(lane + index) % routes.length];
+        const entry = entries[(lane * requestsPerLane + index) % entries.length];
+        const start = performance.now();
+        await route.run(entry);
+        route.samples.push(performance.now() - start);
+      }
+    }));
+    return {
+      fixture: { publishedListings: entries.length, districts: workloadDistricts.length, imagesPerListing: imageSlots,
+        imageAssets: workload.assetIds.size, storage: "read_only_fixture", authority: "synthetic" },
+      concurrency, searchPageSize: pageSize, elapsedMs: Math.round(performance.now() - measuredStarted),
+      aggregate: latency(routes.flatMap(route => route.samples)),
+      routes: Object.fromEntries(routes.map(route => [route.name, latency(route.samples)])),
+      limitations: ["localhost_http_and_database", "synthetic_small_images_and_verification", "not_hosted_capacity_or_sla"],
+    };
+  });
+}
+
+async function verifyRecovery(database: string, workload: Workload) {
+  await withWorkloadApp(database, workload, async request => {
+    const denied = await request(`/api/v1/me/listings/${legacyDraft}`, { ...gate, ...auth });
+    equal(denied.status, 401);
+    await denied.arrayBuffer();
+    const [withdrawn, retained] = workload.entries;
+    for (const path of [`/api/v1/listings/${publishedId}`, `/listings/${publishedId}`, withdrawn.snapshot.images[0].displayPath,
+      withdrawn.snapshot.images[0].thumbnailPath]) {
+      const response = await request(path);
+      equal(response.status, 404, path);
+      await response.arrayBuffer();
+    }
+    await verifySearch(request, searchPath, workload.entries.slice(1, pageSize + 1));
+    const html = await readHtml(request, htmlSearchPath);
+    ok(!html.includes(withdrawn.snapshot.title));
+    ok(html.includes(retained.snapshot.title));
+    await verifyDetail(request, retained);
+    await verifyImage(request, retained, "display", workload.variants);
+    await verifyImage(request, retained, "thumbnail", workload.variants);
+  });
 }
 
 let started = false;
@@ -304,10 +538,12 @@ try {
   await measure("forwardMigrationsMs", () => withDb("expanded", async db => { await migrate(db, newer); await migratedFacts(db); }));
   const previous = await measure("previousArtifactBuildMs", buildPreviousArtifact);
   await measure("previousArtifactApiSmokeMs", () => previousSmoke("expanded", previous));
-  const load = await measure("apiSmokeAndLoadMs", () => smoke("expanded", true));
+  const workload = await createWorkload();
+  await measure("seedWorkloadMs", () => withDb("expanded", db => seedWorkload(db, workload)));
+  const load = await measure("apiSmokeAndLoadMs", () => runWorkload("expanded", workload));
   const expandedBackup = await measure("expandedBackupMs", () => dump("expanded", "expanded.dump"));
   await measure("expandedRestoreMs", () => restore("restored", expandedBackup));
-  await withDb("restored", async db => { await migratedFacts(db); });
+  await withDb("restored", async db => { await migratedFacts(db); await verifyRestoredWorkload(db, workload); });
   const before = { deleted: "TRASHED", withdrawn: "PUBLISHED", projection: 1, revoked: false };
   const after = { deleted: "DELETED", withdrawn: "ARCHIVED", projection: 0, revoked: true };
   await withDb("expanded", async db => {
@@ -321,11 +557,13 @@ try {
     await applyRecoveryFixture(db);
     deepStrictEqual(await protection(db), after);
   }));
-  await measure("recoveredApiSmokeMs", () => smoke("restored", false));
+  await measure("recoveredApiSmokeMs", () => verifyRecovery("restored", workload));
   report = {
     scope: "isolated_postgresql_rehearsal", postgres, node: process.version, baselineRevision, baselineMigration, migrations: migrations.length,
     forwardMigrations: newer, backupBytes: { baseline: statSync(oldBackup).size, expanded: statSync(expandedBackup).size },
-    timings, load, restoredFacts: ["legacy_draft_and_media", "known_and_unknown_formal_bytes", "active_and_restricted_accounts", "synthetic_post_backup_deletion_withdrawal_and_session_revocation"],
+    timings, load, restoredFacts: ["legacy_draft_and_media", "known_and_unknown_formal_bytes", "active_and_restricted_accounts",
+      "populated_public_snapshots_and_attached_media_references", "synthetic_post_backup_deletion_withdrawal_and_session_revocation",
+      "withdrawn_html_api_and_both_image_routes_blocked", "retained_search_detail_and_both_image_variants_available"],
     migrationExecution: "ordered_sql",
     rollbackCompatibility: {
       validated: ["previous_compiled_api_readiness", "previous_compiled_api_authenticated_draft_read", "previous_compiled_api_draft_create_on_expanded_schema"],

@@ -119,7 +119,10 @@ const bindingOf = ({ ownerId, scopeId, kind, subjectDigest, boundRevision }: Lis
 });
 
 /** The supplied policy checks local source authority and capability. It should not make provider calls in a transaction. */
-export function createListingVerificationEvidenceReader(authorizeSource: ListingVerificationSourcePolicy): ListingVerificationReader {
+export function createListingVerificationEvidenceReader(
+  authorizeSource: ListingVerificationSourcePolicy,
+  source?: Pick<ListingVerificationSource, "type" | "authority" | "actorReference">,
+): ListingVerificationReader {
   return async (tx: Prisma.TransactionClient, row: Listing, at: Date): Promise<ListingVerificationFacts | null> => {
     if (!instant(at)) return null;
     const bindings = await readListingVerificationBindings(tx, row);
@@ -132,6 +135,7 @@ export function createListingVerificationEvidenceReader(authorizeSource: Listing
       const approval = await tx.listingVerificationDecision.findFirst({
         where: {
           ...target,
+          ...(source ? { sourceType: source.type, sourceAuthority: source.authority, sourceActorReference: source.actorReference } : {}),
           ...(kind === "ADDRESS" ? { boundRevision: { in: revisions } } : {}),
           revokesId: null,
           decidedAt: { lte: at },

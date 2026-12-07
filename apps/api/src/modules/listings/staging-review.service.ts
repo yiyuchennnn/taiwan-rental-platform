@@ -5,7 +5,8 @@ import { z } from "zod";
 import { createAccountRecoveryLimiter } from "../accounts/recovery-limiter.js";
 import type { AuthenticatedSession } from "../auth/require-auth.js";
 import {
-  createListingVerificationService, ListingVerificationError, readListingVerificationBindings,
+  createListingVerificationEvidenceReader, createListingVerificationService, ListingVerificationError,
+  readListingVerificationBindings, type ListingVerificationReader,
 } from "./listing-verification.service.js";
 
 const opaqueReference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/);
@@ -52,11 +53,32 @@ const conflict = () => new StagingReviewError(409, "STAGING_REVIEW_CONFLICT", "�
 const inactive = () => new StagingReviewError(409, "STAGING_REVIEW_INVALID_STATE", "目前案件狀態無法執行這個操作");
 const invalidPassword = () => new StagingReviewError(403, "STAGING_REVIEW_PASSWORD_INVALID", "無法確認目前登入帳號的密碼");
 
+function caseAuthority(config: StagingReviewConfig) {
+  return "staging-review-v1:" + createHash("sha256")
+    .update(JSON.stringify([config.listingId, config.caseReference, config.policyReference, config.expiresAt])).digest("hex");
+}
+
+/** Reads the verification portion of evidence for one staging case. The independent publication safety reader is still required. */
+export function createStagingReviewVerificationReader(configuration: StagingReviewConfig): ListingVerificationReader {
+  const config = caseSchema.parse(configuration);
+  const deadline = new Date(config.expiresAt);
+  const source = { type: "REVIEWER" as const, authority: caseAuthority(config), actorReference: config.reviewerUserId };
+  const read = createListingVerificationEvidenceReader(async (_tx, fact) =>
+    fact.expiresAt?.getTime() === deadline.getTime() && fact.source.decisionReference.startsWith("APPROVE:"), source);
+
+  return async (tx, row, at) => {
+    if (row.id !== config.listingId || row.publisherId === config.reviewerUserId || at >= deadline) return null;
+    const reviewer = await tx.user.findFirst({
+      where: { id: config.reviewerUserId, isActive: true, accountState: "ACTIVE" }, select: { id: true },
+    });
+    return reviewer ? read(tx, row, at) : null;
+  };
+}
+
 export function createStagingReviewService(db: PrismaClient, configuration: StagingReviewConfig, clock = () => new Date()) {
   const config = Object.freeze(caseSchema.parse(configuration));
   const deadline = new Date(config.expiresAt);
-  const authority = "staging-review-v1:" + createHash("sha256")
-    .update(JSON.stringify([config.listingId, config.caseReference, config.policyReference, config.expiresAt])).digest("hex");
+  const authority = caseAuthority(config);
   const reviewer = config.reviewerUserId;
   const attempts = createAccountRecoveryLimiter({ maxAttempts: 12, windowMs: 60_000, maxKeys: 2, previewTtlMs: 60_000 }, clock);
 

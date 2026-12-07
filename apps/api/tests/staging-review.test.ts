@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import argon2 from "argon2";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createSessionService } from "../src/modules/auth/session.service.js";
-import { createStagingReviewService, readStagingReviewConfig } from "../src/modules/listings/staging-review.service.js";
+import { createStagingReviewService, createStagingReviewVerificationReader, readStagingReviewConfig } from "../src/modules/listings/staging-review.service.js";
 import { isolatedDatabase } from "./helpers/isolated-database.js";
 
 let fixture: Awaited<ReturnType<typeof isolatedDatabase>>;
@@ -97,4 +97,26 @@ test("changing the listing revision, contact value or case deadline blocks stale
   setAt(new Date(config.expiresAt));
   expect((await service.read(reviewer)).review.phone).toBe("EXPIRED");
   await expect(service.decide(reviewer, { ...second, kind: "ADDRESS" })).rejects.toMatchObject({ code: "STAGING_REVIEW_EXPIRED" });
+});
+
+test("staging verification reads only current decisions for the assigned case and active reviewer", async () => {
+  const { db, service, reviewer, listing, config, makeListing } = await scenario();
+  const at = new Date(new Date(config.expiresAt).getTime() - 600_000);
+  const read = (settings = config, row = listing, instant = at) =>
+    db.$transaction(tx => createStagingReviewVerificationReader(settings)(tx, row, instant));
+
+  await expect(read()).resolves.toBeNull();
+  for (const kind of ["EMAIL", "PUBLISHER", "ADDRESS", "PHONE"]) {
+    await service.decide(reviewer, { ...approval, kind });
+  }
+  await expect(read()).resolves.toMatchObject({
+    verifiedChannels: { phone: true, line: false },
+    validUntil: new Date(config.expiresAt),
+    checks: { identity: true, contactControl: true, address: true },
+  });
+  await expect(read(config, await makeListing())).resolves.toBeNull();
+  await expect(read({ ...config, policyReference: "another-policy" })).resolves.toBeNull();
+  await expect(read(config, listing, new Date(config.expiresAt))).resolves.toBeNull();
+  await db.user.update({ where: { id: reviewer.user.id }, data: { isActive: false, accountState: "RESTRICTED" } });
+  await expect(read()).resolves.toBeNull();
 });

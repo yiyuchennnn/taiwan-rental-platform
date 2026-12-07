@@ -8,7 +8,8 @@ import {
   createListingVerificationService,
   type ListingVerificationSourcePolicy,
 } from "../../src/modules/listings/listing-verification.service.js";
-import { createPublicationEvidenceReader } from "../../src/modules/listings/publication-evidence.js";
+import { createPublicationEvidenceReader, type PublicationSafetyReader } from "../../src/modules/listings/publication-evidence.js";
+import { createStagingReviewVerificationReader } from "../../src/modules/listings/staging-review.service.js";
 import type { MediaDependencies, RecoverableImageStore } from "../../src/modules/media/draft-media.service.js";
 import { createListingImageCapacityAuthorizer, readListingImageStorageUsage, type ReadEffectiveLimit } from "../../src/modules/media/listing-image-capacity.js";
 import type { ImageVariantName } from "../../src/modules/media/private-image-store.js";
@@ -92,7 +93,7 @@ export async function createStagingPublicationFixture() {
     leaseMs: 60_000,
     options: { maxInputBytes: 10_000, maxInputPixels: 10_000, displayMaxEdge: 32, thumbnailMaxEdge: 16, quality: 82, timeoutSeconds: 5 },
   };
-  const evidence = createPublicationEvidenceReader(createListingVerificationEvidenceReader(authorizeSource), async (tx, row) => {
+  const readSafety: PublicationSafetyReader = async (tx, row) => {
     if (row.title !== title || row.description !== description || row.contactName !== contactName || row.contactPhone !== phone || row.contactLine !== line ||
         row.exactAddressConsentAt !== null || row.moderationStatus !== "NONE") return null;
     const privateAddress = await tx.draftAddress.findUnique({ where: { listingId: row.id } });
@@ -127,14 +128,18 @@ export async function createStagingPublicationFixture() {
       validUntil: null,
       checks: { privacy: true, duplicateUnit: true, imageRightsAndAssets: true, capacityAccounting: true, accountAndEntitlementLifecycle: true },
     };
-  });
+  };
 
   try {
     await db.city.create({ data: { code: address.cityCode, name: "隔離縣市", isEnabled: true, publicationPolicy: "OPEN" } });
     await db.district.create({ data: { code: address.districtCode, cityCode: address.cityCode, name: "隔離區" } });
     const searchCursorSecret = randomBytes(32);
-    const createApplication = (options: NonNullable<Parameters<typeof createApp>[3]> = {}) =>
-      createApp(db, media, evidence, { ...options, searchCursorSecret });
+    const createApplication = (options: NonNullable<Parameters<typeof createApp>[3]> = {}) => {
+      const verification = options.web?.stagingReview
+        ? createStagingReviewVerificationReader(options.web.stagingReview)
+        : createListingVerificationEvidenceReader(authorizeSource);
+      return createApp(db, media, createPublicationEvidenceReader(verification, readSafety), { ...options, searchCursorSecret });
+    };
     const app = createApplication();
     const draft = {
       title, description, rentalType: "INDEPENDENT_SUITE", buildingType: "TOWNHOUSE", areaPings: 8.5,

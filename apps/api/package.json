@@ -9,6 +9,7 @@
     "start": "node dist/server.js",
     "start:media-cleanup": "node dist/media-cleanup.js",
     "rehearse:site": "node --import tsx scripts/rehearse-site.mjs",
+    "rehearse:article": "node --import tsx scripts/rehearse-article-site.mjs",
     "rehearse:payment": "node --import tsx scripts/rehearse-payment.ts",
     "rehearse:database": "node --import tsx scripts/rehearse-db-release.ts",
     "typecheck": "tsc --noEmit && tsc --project tests/tsconfig.json",

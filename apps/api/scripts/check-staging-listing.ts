@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { readFile } from "node:fs/promises";
 import sharp, { type Metadata } from "sharp";
 import { z } from "zod";
 import { publicListingSchema } from "../src/modules/listings/public-listing.schema.js";
@@ -11,6 +12,10 @@ const readinessSchema = z.object({ data: z.object({
   database: z.literal("READY"), schema: z.literal("READY"),
   capabilities: z.object({ draftCommands: z.literal(true), imageUpload: z.boolean(), publication: z.boolean() }),
 }) });
+const namedRegionSchema = z.object({ code: z.string().trim().min(1), name: z.string().trim().min(1) });
+const cityCatalogueSchema = namedRegionSchema.extend({ districts: z.array(namedRegionSchema) });
+const regionSchema = cityCatalogueSchema.extend({ publicationPolicy: z.enum(["UNKNOWN", "NOT_OPEN", "OPEN", "STOP_NEW"]) });
+const regionsSchema = z.object({ data: z.object({ regions: z.array(regionSchema) }) });
 const publicDetailSchema = z.object({ data: z.object({ listing: publicListingSchema }).strict() }).strict();
 const contactModes = z.enum(["phone", "line", "both"]);
 type Arguments = { origin: string; publicId?: string; contact?: z.infer<typeof contactModes> };
@@ -41,6 +46,24 @@ function parseArguments(values: string[]): Arguments {
   const contact = contactValue ? contactModes.safeParse(contactValue) : undefined;
   if (contact && !contact.success) fail("INPUT", "INVALID_EXPECTED_CONTACT_MODE");
   return { origin: url.origin, publicId, contact: contact?.data };
+}
+
+async function summarizeRegions(regions: z.infer<typeof regionSchema>[]) {
+  const bundle = new URL("../prisma/data/taiwan-districts.json", import.meta.url);
+  const requiredCities = z.array(cityCatalogueSchema).nonempty().parse(JSON.parse(await readFile(bundle, "utf8")));
+  const codes = new Map(regions.map(city => [city.code, new Set(city.districts.map(district => district.code))]));
+  const complete = requiredCities.every(city => {
+    const districts = codes.get(city.code);
+    return districts && city.districts.every(district => districts.has(district.code));
+  });
+  const openCities = regions.filter(city => city.publicationPolicy === "OPEN");
+  return {
+    metadata: regions.length === 0 ? "EMPTY" : complete ? "READY" : "PARTIAL",
+    cities: regions.length,
+    districts: regions.reduce((total, city) => total + city.districts.length, 0),
+    openCities: openCities.length,
+    openCitiesWithDistricts: openCities.filter(city => city.districts.length > 0).length,
+  } as const;
 }
 
 /** Read-only guest checks. The application must already be isolated and the operator must have permission to view the case. */
@@ -89,8 +112,12 @@ export async function checkStagingListing(args: string[]) {
   const readiness = readinessSchema.safeParse(await json("API_READINESS", readinessResponse));
   if (!readiness.success) fail("API_READINESS", "READINESS_CONTRACT_MISMATCH", readinessResponse);
   const capabilities = readiness.data.data.capabilities;
+  const regionsResponse = await get("REGION_CATALOGUE", "/web/regions", "application/json");
+  const regions = regionsSchema.safeParse(await json("REGION_CATALOGUE", regionsResponse));
+  if (!regions.success) fail("REGION_CATALOGUE", "REGION_CATALOGUE_CONTRACT_MISMATCH", regionsResponse);
+  const regionCatalogue = await summarizeRegions(regions.data.data.regions);
 
-  if (!publicId) return { scope: "STAGING_READINESS_ONLY", checks, capabilities,
+  if (!publicId) return { scope: "STAGING_READINESS_ONLY", checks, capabilities, regionCatalogue,
     operatorGates: ["RESOURCE_ISOLATION", "REVIEWER_AND_AUTHORIZED_CASE", "R2_UPLOAD_AND_CLEANUP", "PUBLICATION_AND_WITHDRAWAL"] };
 
   const detailPath = `/api/v1/listings/${publicId}`;
@@ -167,7 +194,7 @@ export async function checkStagingListing(args: string[]) {
       refreshed.contactLine !== listing.contactLine || refreshed.contactName !== listing.contactName)
     fail("PUBLIC_DETAIL_RECHECK", "LISTING_OR_CONTACT_CHANGED_DURING_CHECK");
 
-  return { scope: "STAGING_PUBLIC_READBACK", checks, capabilities, revision: listing.revision,
+  return { scope: "STAGING_PUBLIC_READBACK", checks, capabilities, regionCatalogue, revision: listing.revision,
     images: listing.images.length, verifiedContactChannels: contact,
     operatorGates: ["EVIDENCE_AUTHORITY_AND_RIGHTS", "R2_UPLOAD_AND_CLEANUP", "BROWSER_CONTACT_ACTION_AND_WITHDRAWAL"] };
 }

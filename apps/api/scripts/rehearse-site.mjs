@@ -23,7 +23,8 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const stagingAccessPassword = randomBytes(24).toString("base64url");
   const httpCredentials = { username: "xinan-staging", password: stagingAccessPassword, origin };
-  app = fixture.createApplication({ web: { origin, staging: true, stagingAccessPassword }, publicMapSource: mapSource });
+  const web = { origin, staging: true, stagingAccessPassword };
+  app = fixture.createApplication({ web, publicMapSource: mapSource });
   assert.equal((await fetch(`${origin}/`)).status, 401);
   assert.equal((await fetch(`${origin}/api/v1/health`)).status, 200);
   browser = await chromium.launch({ executablePath: process.env.XINAN_CHROMIUM_EXECUTABLE || undefined, headless: true });
@@ -119,7 +120,52 @@ try {
     await mkdir(screenshotDirectory, { recursive: true });
     await publisher.screenshot({ path: join(screenshotDirectory, "publisher-preview.png"), fullPage: true });
   }
-  const decisions = await fixture.approveListing(listing.id);
+
+  // Reassemble the isolated server with a single authorized reviewer after the case exists.
+  const reviewer = await browser.newPage({ viewport: { width: 1280, height: 900 }, httpCredentials });
+  reviewer.setDefaultTimeout(12_000);
+  reviewer.on("pageerror", error => pageErrors.push(error.message));
+  const reviewerEmail = `review-${randomUUID()}@${fixture.emailDomain}`;
+  const reviewerPassword = "IsolatedReviewerPassword123!";
+  await reviewer.goto(`${origin}/publisher`);
+  await reviewer.locator(action("auth-register")).click();
+  await reviewer.locator('input[name="email"]').fill(reviewerEmail);
+  await reviewer.locator('input[name="password"]').fill(reviewerPassword);
+  await reviewer.locator('form[data-pub-form="auth"] button[type="submit"]').click();
+  await reviewer.getByRole("heading", { name: "我的房源" }).waitFor();
+  const reviewerUser = await fixture.db.user.findUniqueOrThrow({ where: { email: reviewerEmail } });
+  const stagingReview = {
+    listingId: listing.id, reviewerUserId: reviewerUser.id, caseReference: "isolated-listing-case",
+    policyReference: "isolated-review-policy", expiresAt: new Date(Date.now() + 600_000).toISOString(),
+  };
+  app = fixture.createApplication({ web: { ...web, stagingReview }, publicMapSource: mapSource });
+  const ownerReview = await publisher.request.get(`${origin}/api/v1/staging/review`, {
+    headers: { "X-Staging-Access": stagingAccessPassword },
+  });
+  assert.equal(ownerReview.status(), 404);
+  await reviewer.goto(`${origin}/staging/review`);
+  await reviewer.getByRole("heading", { name: `案件 ${stagingReview.caseReference}`, exact: true }).waitFor();
+  assert.ok(!(await reviewer.content()).includes(fixture.draft.address.addressLine));
+  assert.ok(!(await reviewer.content()).includes(fixture.draft.contactPhone));
+
+  async function recordReview(button, label, reference, expectedBadge) {
+    await reviewer.getByRole("button", { name: `${button} ${label}`, exact: true }).click();
+    const form = reviewer.locator("[data-review-decision]");
+    await form.locator('[name="reference"]').fill(reference);
+    await form.locator('[name="password"]').fill(reviewerPassword);
+    await form.locator('[name="confirmed"]').check();
+    await form.locator("[data-review-submit]").click();
+    const row = reviewer.locator("[data-review-fields] > div").filter({ hasText: label });
+    await row.getByText(expectedBadge, { exact: true }).waitFor();
+  }
+
+  for (const [label, reference] of [["Email 控制權", "email"], ["刊登身分及授權", "publisher"], ["地址及出租單位", "address"]]) {
+    await recordReview("記錄通過", label, `isolated-${reference}`, "查核通過");
+  }
+  await preview();
+  await publisher.getByText(/發布查核目前無法確認/).waitFor();
+  assert.equal(await publisher.locator(action("publish")).isDisabled(), true);
+  await recordReview("記錄通過", "電話控制權", "isolated-phone", "查核通過");
   await preview();
   await publisher.locator("[data-pub-confirm]").check();
   await publisher.locator(action("publish")).click();
@@ -244,9 +290,9 @@ try {
     await publisher.screenshot({ path: join(screenshotDirectory, "publisher-desktop.png"), fullPage: true });
     await renter.screenshot({ path: join(screenshotDirectory, "renter-mobile.png"), fullPage: true });
   }
-  const confirmed = decisions.get("PHONE");
-  assert.ok(confirmed);
-  await fixture.revokeApproval(confirmed);
+  await reviewer.locator("[data-review-refresh]").click();
+  await reviewer.getByText(/已公開 · 版本/).waitFor();
+  await recordReview("撤銷結果", "電話控制權", "isolated-phone-revoked", "已撤銷");
   const guarded = renter.waitForResponse(response => response.url().includes(`/api/v1/listings/${listing.publicId}`) && response.status() === 503);
   await renter.getByTestId("contact-open").click();
   await guarded;
@@ -254,7 +300,7 @@ try {
   assert.ok(await renter.locator("[data-contact-confirm]").isHidden());
   assert.equal((await renter.reload()).status(), 503);
   assert.deepEqual(pageErrors, []);
-  console.log("PASS: isolated publisher draft validation on desktop and mobile, mobile renter, approved area navigation and viewport recovery, versioned publication, contact recheck, fee display and revocation");
+  console.log("PASS: isolated publisher draft validation, scoped reviewer approval and revocation, versioned publication, mobile renter, map navigation and recovery, fee display and contact recheck");
 } finally {
   await browser?.close();
   if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

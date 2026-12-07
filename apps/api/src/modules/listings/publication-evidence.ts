@@ -26,7 +26,7 @@ export type PublicationEvidenceReader = (
 } | null>;
 
 type Proof = NonNullable<Awaited<ReturnType<PublicationEvidenceReader>>>;
-type PublicationSafetyReader = (tx: Prisma.TransactionClient, row: Listing, at: Date) => Promise<{
+export type PublicationSafetyReader = (tx: Prisma.TransactionClient, row: Listing, at: Date) => Promise<{
   sourceReference: string;
   validUntil: Date | null;
   checks: Omit<Proof["checks"], "identity" | "contactControl" | "address">;
