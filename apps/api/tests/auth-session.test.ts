@@ -22,6 +22,7 @@ import { createDraftService } from "../src/modules/listings/draft.service.js";
 import { resolveCurrentEntitlement } from "../src/modules/entitlements/entitlement.service.js";
 import { planCatalog } from "../src/modules/entitlements/plan-catalog.js";
 import { parseStagingConnection, resetPublisherPassword, stagingDatabaseName } from "../scripts/reset-staging-publisher-password.js";
+import { clearStagingTestAccount } from "../scripts/delete-staging-test-account.js";
 
 // Dedicated disposable Unix-socket cluster. Never read .env or DATABASE_URL.
 const root = mkdtempSync(join(tmpdir(), "rental-auth-"));
@@ -128,7 +129,7 @@ test("staging reset accepts only the matching Render database and validates TLS"
   }
 });
 
-test("resetting the original staging member keeps its draft and invalidates old and racing logins", async () => {
+test("staging recovery preserves the original draft and a separate confirmed purge releases a disposable email", async () => {
   const pg = { host: root, user: "postgres" };
   const admin = new Client({ ...pg, database: "postgres" });
   await admin.connect();
@@ -168,6 +169,27 @@ test("resetting the original staging member keeps its draft and invalidates old 
     expect(signedIn.body.data.user).toEqual(owner);
     expect(await prisma.listing.findUniqueOrThrow({ where: { id: draft.id } })).toEqual(draft);
     expect((await prisma.user.findUniqueOrThrow({ where: { id: owner.id } })).accountRevision).toBe(1);
+
+    const picture = await prisma.listingMedia.create({ data: { listingId: draft.id, url: "private:isolated-photo" } });
+    await expect(clearStagingTestAccount(db, original.email, "123")).rejects.toThrow(/房源照片引用/);
+    await prisma.listingMedia.delete({ where: { id: picture.id } });
+    const preview = await clearStagingTestAccount(db, original.email, "123");
+    expect(preview).toMatchObject({ drafts: 1, deleted: false });
+    expect(preview.receipt).toMatch(/^[a-f0-9]{64}$/);
+    await http.get("/auth/me").set("Authorization", `Bearer ${newToken}`).expect(200);
+    await prisma.listing.update({ where: { id: draft.id }, data: { revision: { increment: 1 } } });
+    await expect(clearStagingTestAccount(db, original.email, "123", preview.receipt)).rejects.toThrow(/草稿已變更/);
+
+    const current = await clearStagingTestAccount(db, original.email, "123");
+    expect(await clearStagingTestAccount(db, original.email, "123", current.receipt)).toEqual({ drafts: 1, deleted: true });
+    expect(await prisma.listing.findUnique({ where: { id: draft.id } })).toBeNull();
+    await http.get("/auth/me").set("Authorization", `Bearer ${newToken}`).expect(401);
+    await http.get("/auth/me").set("Authorization", `Bearer ${foreignToken}`).expect(200);
+    const replacement = (await http.post("/auth/register").send(original).expect(201)).body.data.user;
+    expect(replacement.id).not.toBe(owner.id);
+    expect(await prisma.listing.count({ where: { publisherId: replacement.id } })).toBe(0);
+    await prisma.listing.create({ data: { title: "123", publisherId: replacement.id } });
+    await expect(clearStagingTestAccount(db, original.email, "123", current.receipt)).rejects.toThrow(/帳號或草稿已變更/);
   } finally {
     try { await prisma.$disconnect(); }
     finally { await db.end(); }
