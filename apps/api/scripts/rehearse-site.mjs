@@ -41,9 +41,51 @@ try {
   assert.ok((await publisher.context().cookies()).some(cookie => cookie.name === "xinan-dev-session" && cookie.httpOnly));
   assert.ok(!(await publisher.evaluate(() => document.cookie)).includes("xinan-dev-session"));
   await publisher.locator(action("create")).first().click();
-  await publisher.locator('[data-pub-field="title"]').fill(fixture.draft.title);
-  await publisher.locator('form[data-pub-form="draft"] button[type="submit"]').click();
-  await publisher.getByText("草稿已儲存。", { exact: true }).waitFor();
+  const titleField = '[data-pub-field="title"]';
+  const areaField = '[data-pub-field="areaPings"]';
+  const saveDraft = publisher.locator('form[data-pub-form="draft"] button[type="submit"]');
+  const saveFeedback = publisher.locator("[data-pub-save-feedback]");
+  const isDraftSave = request => request.method() === "PATCH" && request.url().endsWith("/work-version");
+  const footerFeedbackVisible = () => saveFeedback.evaluate(summary => {
+    const bounds = summary.getBoundingClientRect();
+    return bounds.top < window.innerHeight && bounds.bottom > 0;
+  });
+
+  await publisher.locator(titleField).fill(fixture.draft.title);
+  await publisher.locator(areaField).fill("0");
+  const blockedSaveRequests = [];
+  const recordBlockedSave = request => { if (isDraftSave(request)) blockedSaveRequests.push(request); };
+  publisher.on("request", recordBlockedSave);
+  await saveDraft.click();
+  const areaIssue = saveFeedback.locator(action("save-issue")).filter({ hasText: "面積" });
+  await areaIssue.waitFor();
+  assert.ok(await footerFeedbackVisible(), "The save feedback must be visible at the bottom of the form");
+  assert.equal(blockedSaveRequests.length, 0, "An invalid field must block the draft PATCH");
+  publisher.off("request", recordBlockedSave);
+  await areaIssue.click();
+  await publisher.waitForFunction(selector => document.activeElement?.matches(selector), areaField);
+  assert.equal(await publisher.locator(areaField).inputValue(), "0");
+  await publisher.locator(areaField).fill("");
+
+  await publisher.setViewportSize({ width: 390, height: 844 });
+  const longTitle = "租".repeat(81);
+  await publisher.locator(titleField).fill(longTitle);
+  await publisher.locator(action("next")).click();
+  const [invalidResponse] = await Promise.all([
+    publisher.waitForResponse(response => isDraftSave(response.request())),
+    saveDraft.click(),
+  ]);
+  assert.equal(invalidResponse.status(), 400);
+  const titleIssue = saveFeedback.locator(action("save-issue")).filter({ hasText: "房源標題" });
+  await titleIssue.waitFor();
+  assert.ok(await footerFeedbackVisible(), "The server error must be visible at the bottom of the mobile form");
+  await titleIssue.click();
+  await publisher.waitForFunction(selector => document.activeElement?.matches(selector), titleField);
+  assert.equal(await publisher.locator(titleField).inputValue(), longTitle);
+  await publisher.locator(titleField).fill(fixture.draft.title);
+  await saveDraft.click();
+  await saveFeedback.getByText("草稿已儲存。", { exact: true }).waitFor();
+  await publisher.setViewportSize({ width: 1440, height: 940 });
 
   // Fill the remaining repetitive fixture fields through the same authenticated
   // browser transport. The actual save, upload, preview and publish below are UI actions.
@@ -212,7 +254,7 @@ try {
   assert.ok(await renter.locator("[data-contact-confirm]").isHidden());
   assert.equal((await renter.reload()).status(), 503);
   assert.deepEqual(pageErrors, []);
-  console.log("PASS: isolated desktop publisher, mobile renter, approved area navigation and viewport recovery, versioned publication, contact recheck, fee display and revocation");
+  console.log("PASS: isolated publisher draft validation on desktop and mobile, mobile renter, approved area navigation and viewport recovery, versioned publication, contact recheck, fee display and revocation");
 } finally {
   await browser?.close();
   if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

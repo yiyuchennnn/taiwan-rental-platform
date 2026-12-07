@@ -21,7 +21,12 @@ const steps = ['基本與地址', '租金與費用', '條件與設備', '照片�
 const statuses = { DRAFT: '草稿', PUBLISHED: '公開中', ARCHIVED: '已封存', TRASHED: '回收區' };
 const fields = ['title', 'description', 'rentalType', 'buildingType', 'buildingDescription', 'areaPings', 'areaSource', 'bedrooms', 'livingRooms', 'bathrooms', 'balconies', 'totalFloors', 'floorMode', 'floorFrom', 'floorTo', 'floors', 'rent', 'deposit', 'depositMode', 'depositMonths', 'elevatorStatus', 'petPolicy', 'petConditions', 'cookingPolicy', 'laundryStatus', 'dryingStatus', 'garbageStatus', 'garbageDisposalDescription', 'subsidyPolicy', 'minimumLeaseMonths', 'occupancyMode', 'availableFrom', 'carParkingStatus', 'motorcycleParkingStatus', 'carParkingType', 'motorcycleParkingType', 'carParkingRequired', 'motorcycleParkingRequired', 'contactName', 'contactPhone', 'contactExtension', 'contactEmail', 'contactLine', 'publisherType', 'companyName', 'authorizationDescription', 'sharedSpaces', 'sharedSpaceDescription', 'additionalConditions', 'address', 'utilityCharges', 'equipmentItems', 'feeItems', 'serviceFeeDescription'];
 const fieldLabels = { title: '房源標題', description: '房源介紹', rentalType: '出租型態', buildingType: '建物型態', buildingDescription: '其他住宅說明', areaPings: '面積', areaSource: '面積來源', bedrooms: '房', livingRooms: '廳', bathrooms: '衛浴', balconies: '陽台', totalFloors: '總樓層', floorMode: '出租樓層方式', floorFrom: '所在樓層', floors: '實際出租樓層', rent: '月租金', deposit: '固定押金', depositMode: '押金方式', depositMonths: '押金月數', elevatorStatus: '電梯', petPolicy: '寵物', petConditions: '寵物條件', cookingPolicy: '開伙', laundryStatus: '洗衣', dryingStatus: '曬衣', garbageStatus: '垃圾處理', subsidyPolicy: '租屋補助', minimumLeaseMonths: '最短租期', occupancyMode: '入住時間', availableFrom: '可入住日期', carParkingStatus: '汽車位', motorcycleParkingStatus: '機車位', contactName: '聯絡人', contactPhone: '電話', contactLine: 'LINE', publisherType: '刊登身分', companyName: '公司名稱', authorizationDescription: '授權說明', sharedSpaces: '共用空間', address: '私人地址', utilityCharges: '水電瓦斯網路', equipmentItems: '設備', feeItems: '費用明細', serviceFeeDescription: '歷史服務費說明', media: '房源照片', contact: '聯絡方式', moderationStatus: '平台限制' };
-const stepFor = path => /^(rent|deposit|feeItems|utilityCharges|serviceFee)/.test(path) ? 1 : /^(equipment|elevator|pet|cooking|laundry|drying|garbage|subsidy|minimum|occupancy|available|carParking|motorcycleParking|shared|additional)/.test(path) ? 2 : /^(media|contact|publisherType|companyName|authorization)/.test(path) ? 3 : 0;
+function stepFor(path) {
+  if (/^(equipment|elevator|pet|cooking|laundry|drying|garbage|subsidy|minimum|occupancy|available|carParking|motorcycleParking|fee:(?:CAR|MOTORCYCLE)_PARKING:|shared|additional)/.test(path)) return 2;
+  if (/^(rent|deposit|feeItems|fee:|utility|service)/.test(path)) return 1;
+  if (/^(media|contact|publisherType|companyName|authorization)/.test(path)) return 3;
+  return 0;
+}
 const labelFor = path => fieldLabels[path] ?? fieldLabels[String(path).split('.')[0]] ?? '房源資料';
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 export function buildDraftPatch(base, work) {
@@ -75,6 +80,7 @@ function dateLabel(value) {
 export async function mountPublisher({ root, api, navigate, session }) {
   const abort = new AbortController();
   const state = { user: session?.user ?? session?.data?.user ?? (session?.id ? session : null), authTab: 'login', view: 'list', status: 'DRAFT', list: [], next: null, regions: [], loading: true, busy: false, error: null, notice: '', row: null, work: null, step: 0, images: [], imagesError: null, capacity: null, preview: null, confirmed: false, rights: false, dirty: false, pending: null, conflict: null, closed: false, rawFloors: null };
+  let saveFeedback = null;
   const idPath = () => `/api/v1/me/listings/${encodeURIComponent(state.row.id)}`;
   const mediaPath = () => `/api/v1/drafts/${encodeURIComponent(state.row.id)}/images`;
   const editing = () => ['DRAFT', 'ARCHIVED'].includes(state.row?.status) && state.row?.moderationStatus === 'NONE';
@@ -86,10 +92,56 @@ export async function mountPublisher({ root, api, navigate, session }) {
   const input = (path, label, { type = 'text', help = '', min, max, step, value = getValue(path), wide = false, placeholder = '', autocomplete = 'off' } = {}) => `<label class="pui-field ${wide ? 'pui-wide' : ''}"><span>${label}</span><input name="${esc(path)}" data-pub-field="${esc(path)}" type="${type}" value="${esc(value)}" ${min != null ? `min="${min}"` : ''} ${max != null ? `max="${max}"` : ''} ${step != null ? `step="${step}"` : ''} placeholder="${esc(placeholder)}" autocomplete="${autocomplete}">${help ? `<small>${help}</small>` : ''}</label>`;
   const textarea = (path, label, help = '', limit = null) => `<label class="pui-field pui-wide"><span>${label}</span><textarea rows="5" name="${esc(path)}" data-pub-field="${esc(path)}" ${limit ? `data-pub-limit="${limit}"` : ''}>${esc(getValue(path))}</textarea><small>${help}${limit ? ` <span data-pub-count="${esc(path)}">${visibleCharacters(getValue(path))} / ${limit} 字</span>` : ''}</small></label>`;
   const group = (number, title, description, body) => `<section class="pui-section"><div class="pui-section-heading"><span>${number}</span><div><h2>${title}</h2><p>${description}</p></div></div><div class="pui-fields">${body}</div></section>`;
+  const fieldControl = path => root.querySelector(`[data-pub-field="${CSS.escape(path)}"]`);
+  function saveIssue(path, message) {
+    let field = path.replace(/^(draft|patch)\./, '');
+    // API array positions refer to the current working draft, while controls use stable fee kinds.
+    const match = /^(feeItems|utilityCharges|equipmentItems)\.(\d+)(?:\.(\w+))?$/.exec(field);
+    if (match) {
+      const [, collection, index, key] = match;
+      const item = state.work[collection]?.[Number(index)];
+      if (item) field = collection === 'equipmentItems' ? `equipment:${item.code}`
+        : collection === 'utilityCharges' ? `utility:${item.kind}:${key ?? 'mode'}`
+          : item.kind === 'SERVICE' && !['payee', 'paymentTiming'].includes(key) ? 'service-mode' : `fee:${item.kind}:${key ?? 'mode'}`;
+    }
+    if (/^floors\.\d+$/.test(field)) field = 'floors';
+    const label = fieldControl(field)?.closest('label')?.querySelector('span')?.textContent;
+    const knownLabels = { 'address.cityCode': '縣市', 'address.districtCode': '行政區', 'address.addressLine': '完整地址', 'address.addressKind': '地址型態', 'address.buildingNumber': '棟別／建物識別', 'address.roomNumber': '房號／獨立單位識別', 'address.roomIdentifierSource': '單位識別來源', 'address.communityName': '社區名稱', contactEmail: 'Email', contactExtension: '分機', 'service-mode': '一次性服務費' };
+    const [, kind, key] = field.split(':');
+    const collectionLabels = { MANAGEMENT: '管理費', SERVICE: '服務費', CAR_PARKING: '汽車位費用', MOTORCYCLE_PARKING: '機車位費用', ...Object.fromEntries(utilities), ...Object.fromEntries(equipment) };
+    const detailLabels = { amount: '金額', frequency: '收取週期', description: '計費說明', rate: '費率', unit: '計量單位', source: '帳單來源', paymentTiming: '收取時間', payee: '收款對象' };
+    return { field, step: stepFor(field), label: label ?? knownLabels[field] ?? (collectionLabels[kind] ? `${collectionLabels[kind]}${detailLabels[key] ?? ''}` : labelFor(field)), message };
+  }
+  function saveFeedbackView() {
+    if (state.pending) return `<p role="alert">上次操作結果尚未確認，請重試原操作。</p>${button('重試原操作', 'retry', state.busy ? 'disabled' : '')}`;
+    if (state.conflict) return `<p role="alert">房源已在其他地方更新。請先比較最新版本，這頁的修改仍在。</p>${actionButton('前往版本比較', 'save-conflict')}`;
+    if (!saveFeedback) return '';
+    const { error, message, issues } = saveFeedback;
+    return `<p role="${error ? 'alert' : 'status'}">${esc(message)}</p>${issues.length ? `<ul>${issues.map(issue => `<li>${actionButton(esc(issue.label), 'save-issue', `data-step="${issue.step}" data-field="${esc(issue.field)}"`)}<span>${esc(issue.message)}</span></li>`).join('')}</ul>` : ''}`;
+  }
+  function updateSaveFeedback() {
+    const feedback = root.querySelector('[data-pub-save-feedback]');
+    if (!feedback) return;
+    feedback.innerHTML = saveFeedbackView();
+    feedback.classList.toggle('is-error', Boolean(saveFeedback?.error || state.pending || state.conflict));
+    root.querySelectorAll('[data-pub-field][aria-invalid]').forEach(control => {
+      control.removeAttribute('aria-invalid');
+      control.removeAttribute('aria-describedby');
+    });
+    for (const issue of saveFeedback?.issues ?? []) {
+      const control = fieldControl(issue.field);
+      control?.setAttribute('aria-invalid', 'true');
+      control?.setAttribute('aria-describedby', 'pui-save-feedback');
+    }
+  }
+  function focusEditorTarget(target) {
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'center' });
+  }
   function banner() {
     let html = state.notice ? `<div class="pui-banner pui-success" role="status">${esc(state.notice)}</div>` : '';
     if (state.error) html += `<div class="pui-banner pui-error" role="alert"><strong>${esc(state.error.message)}</strong>${state.error.details.length ? `<ul>${state.error.details.map(item => `<li>${esc(labelFor(String(item.path).replace(/^(draft|patch)\./, '')))}：${esc(item.message ?? '請確認格式或填寫方式')}</li>`).join('')}</ul>` : ''}${state.error.code === 'UNAUTHENTICATED' ? '<p>請在另一個分頁登入，再回到本頁重試。</p><a href="/publisher" target="_blank" rel="noopener">開啟登入頁</a>' : ''}</div>`;
-    if (state.pending) html += `<div class="pui-banner pui-warning" role="alert"><strong>上次操作結果尚未確認</strong><p>請先重試相同操作。系統會沿用原識別碼，不重新建立第二筆。</p>${button('重試原操作', 'retry', state.busy ? 'disabled' : '')}</div>`;
+    if (state.pending && !(state.view === 'editor' && editing())) html += `<div class="pui-banner pui-warning" role="alert"><strong>上次操作結果尚未確認</strong><p>請先重試相同操作。系統會沿用原識別碼，不重新建立第二筆。</p>${button('重試原操作', 'retry', state.busy ? 'disabled' : '')}</div>`;
     return html;
   }
   function authView() {
@@ -175,16 +227,20 @@ export async function mountPublisher({ root, api, navigate, session }) {
     const row = state.row;
     const stagingReference = document.querySelector('.site-stage')
       ? `<details class="pui-staging-reference"><summary>查核案件設定用識別碼</summary><p>由預備環境管理員使用。</p><code>${esc(row.id)}</code></details>` : '';
-    return `<header class="pui-header"><div><button type="button" class="pui-back" data-pub-action="back">← 我的房源</button><h1>${esc(row.title || '新增房源草稿')}</h1><div class="pui-editor-meta"><span class="pui-tag">${statuses[row.status] ?? '待核對狀態'}</span><span>版本 ${esc(row.revision)}</span><span data-pub-save-state>${state.dirty ? '有尚未儲存的修改' : `已儲存 · ${dateLabel(row.updatedAt)}`}</span></div></div>${!editing() ? '' : `<div class="pui-header-actions">${row.status === 'ARCHIVED' ? button('轉回草稿', 'transition', 'data-transition="to-draft"') : button('封存', 'transition', 'data-transition="archive"')}${actionButton('移至回收區', 'transition', 'data-transition="trash"')}</div>`}</header>${banner()}${stagingReference}${conflictView()}${!editing() ? readonlyView() : `<nav class="pui-steps" aria-label="刊登編輯步驟">${steps.map((title, index) => `<button type="button" data-pub-action="step" data-step="${index}" ${state.step === index ? 'aria-current="step"' : ''}><span>${index + 1}</span><strong>${title}</strong></button>`).join('')}</nav><div class="pui-editor-grid"><div class="pui-editor-main"><form data-pub-form="draft"><fieldset ${state.busy || state.pending ? 'disabled' : ''}><legend class="pui-sr-only">${steps[state.step]}</legend>${[basicView, feesView, conditionsView, photoView, reviewView][state.step]()}</fieldset><div class="pui-save-bar"><span data-pub-save-state>${state.dirty ? '尚未儲存' : `已儲存 · ${dateLabel(row.updatedAt)}`}</span><div>${state.step > 0 ? button('上一步', 'previous') : ''}<button type="submit" class="pui-button" ${state.busy || state.pending ? 'disabled' : ''}>${state.busy ? '處理中…' : '儲存草稿'}</button>${state.step < 4 ? button('下一步 →', 'next', 'class="pui-button pui-primary"') : ''}</div></div></form></div><aside class="pui-side-card"><span class="pui-eyebrow">YOUR LISTING</span><h2>把條件說清楚</h2><p>先完成現在知道的內容。未知與不提供是不同答案，之後仍可回來補齊。</p><dl><div><dt>月租金</dt><dd data-pub-rent>${money(state.work.rent)}</dd></div><div><dt>照片</dt><dd>${state.images.length} 張${state.images.some(image => image.isCover) ? ' · 已指定封面' : ''}</dd></div><div><dt>目前狀態</dt><dd>${statuses[row.status]}</dd></div></dl><div class="pui-side-divider"></div><strong>儲存與公開分開</strong><p>草稿保存成功後才會顯示已儲存；完成欄位檢查，仍須通過身分、聯絡、地址與容量等關卡。</p>${state.step !== 4 ? button('前往檢查', 'step', 'data-step="4"') : ''}</aside></div>`}`;
+    return `<header class="pui-header"><div><button type="button" class="pui-back" data-pub-action="back">← 我的房源</button><h1>${esc(row.title || '新增房源草稿')}</h1><div class="pui-editor-meta"><span class="pui-tag">${statuses[row.status] ?? '待核對狀態'}</span><span>版本 ${esc(row.revision)}</span><span data-pub-save-state>${state.dirty ? '有尚未儲存的修改' : `已儲存 · ${dateLabel(row.updatedAt)}`}</span></div></div>${!editing() ? '' : `<div class="pui-header-actions">${row.status === 'ARCHIVED' ? button('轉回草稿', 'transition', 'data-transition="to-draft"') : button('封存', 'transition', 'data-transition="archive"')}${actionButton('移至回收區', 'transition', 'data-transition="trash"')}</div>`}</header>${banner()}${stagingReference}${conflictView()}${!editing() ? readonlyView() : `<nav class="pui-steps" aria-label="刊登編輯步驟">${steps.map((title, index) => `<button type="button" data-pub-action="step" data-step="${index}" ${state.step === index ? 'aria-current="step"' : ''}><span>${index + 1}</span><strong>${title}</strong></button>`).join('')}</nav><div class="pui-editor-grid"><div class="pui-editor-main"><form data-pub-form="draft" novalidate><fieldset ${state.busy || state.pending ? 'disabled' : ''}><legend class="pui-sr-only">${steps[state.step]}</legend>${[basicView, feesView, conditionsView, photoView, reviewView][state.step]()}</fieldset><div class="pui-save-bar"><div id="pui-save-feedback" class="pui-save-feedback" data-pub-save-feedback tabindex="-1"></div><span data-pub-save-state>${state.dirty ? '尚未儲存' : `已儲存 · ${dateLabel(row.updatedAt)}`}</span><div>${state.step > 0 ? button('上一步', 'previous') : ''}<button type="submit" class="pui-button" ${state.busy || state.pending || state.conflict ? 'disabled' : ''}>${state.busy ? '處理中…' : '儲存草稿'}</button>${state.step < 4 ? button('下一步 →', 'next', 'class="pui-button pui-primary"') : ''}</div></div></form></div><aside class="pui-side-card"><span class="pui-eyebrow">YOUR LISTING</span><h2>把條件說清楚</h2><p>先完成現在知道的內容。未知與不提供是不同答案，之後仍可回來補齊。</p><dl><div><dt>月租金</dt><dd data-pub-rent>${money(state.work.rent)}</dd></div><div><dt>照片</dt><dd>${state.images.length} 張${state.images.some(image => image.isCover) ? ' · 已指定封面' : ''}</dd></div><div><dt>目前狀態</dt><dd>${statuses[row.status]}</dd></div></dl><div class="pui-side-divider"></div><strong>儲存與公開分開</strong><p>草稿保存成功後才會顯示已儲存；完成欄位檢查，仍須通過身分、聯絡、地址與容量等關卡。</p>${state.step !== 4 ? button('前往檢查', 'step', 'data-step="4"') : ''}</aside></div>`}`;
   }
   function render() {
     if (state.closed) return;
     root.innerHTML = `<div class="pui" aria-busy="${state.busy}">${!state.user ? authView() : state.view === 'editor' && state.row ? editorView() : listView()}</div>`;
+    updateSaveFeedback();
+  }
+  function updateSaveState() {
+    root.querySelectorAll('[data-pub-save-state]').forEach(node => { node.textContent = state.dirty ? '有尚未儲存的修改' : `已儲存 · ${dateLabel(state.row.updatedAt)}`; });
   }
   function markDirty() {
     state.dirty = Object.keys(buildDraftPatch(state.row, state.work)).length > 0 || state.rawFloors != null;
     state.preview = null; state.confirmed = false;
-    root.querySelectorAll('[data-pub-save-state]').forEach(node => { node.textContent = state.dirty ? '有尚未儲存的修改' : `已儲存 · ${dateLabel(state.row.updatedAt)}`; });
+    updateSaveState();
     const rent = root.querySelector('[data-pub-rent]'); if (rent) rent.textContent = money(state.work.rent);
   }
   async function loadList(more = false) {
@@ -211,6 +267,7 @@ export async function mountPublisher({ root, api, navigate, session }) {
   }
   async function open(id) {
     if (state.dirty && !window.confirm('目前有尚未儲存的修改。確定放棄並開啟其他內容？')) return;
+    saveFeedback = null;
     state.busy = true; state.error = null; state.notice = ''; render();
     try {
       const result = await api(`/api/v1/me/listings/${encodeURIComponent(id)}`, { signal: abort.signal });
@@ -220,17 +277,23 @@ export async function mountPublisher({ root, api, navigate, session }) {
     finally { state.busy = false; render(); }
   }
   async function execute(operation) {
+    saveFeedback = null;
     state.busy = true; state.error = null; state.notice = ''; render();
     try {
       const result = await api(operation.path, { method: operation.method, body: operation.body, headers: operation.headers, signal: abort.signal });
       state.pending = null;
       if (operation.kind === 'create') { await open(result.data.operation.resourceId); state.notice = '草稿已建立，可以開始編輯。'; }
-      else if (operation.kind === 'save') { await refreshRow(); state.notice = '草稿已儲存。'; state.preview = null; state.conflict = null; }
+      else if (operation.kind === 'save') { await refreshRow(); saveFeedback = { message: '草稿已儲存。', issues: [] }; state.preview = null; state.conflict = null; }
       else if (operation.kind === 'transition' || operation.kind === 'publish') { await refreshRow(); state.preview = null; state.notice = result.data.operation.resultStatus === 'PUBLISHED' ? '後端已確認發布成功。' : `狀態已更新為${statuses[result.data.operation.resultStatus] ?? result.data.operation.resultStatus}。`; }
       else { await refreshRow(); await refreshMedia(); state.preview = null; state.notice = operation.kind === 'remove-image' ? result.data.cleanupPending ? '圖片位置已移除，實際清理尚未完成，容量尚未釋出。' : '圖片位置已移除，請以容量重新核對結果為準。' : '照片已更新。'; }
       return true;
     } catch (error) {
-      const facts = errorFacts(error); state.error = facts;
+      const facts = errorFacts(error);
+      if (operation.kind === 'save') {
+        const issues = facts.details.filter(item => typeof item.path === 'string' && item.path.startsWith('patch.'))
+          .map(item => saveIssue(item.path, item.message ?? (item.path === 'patch.title' ? '最多 80 個可見字元，請移除 HTML 標記。' : '請確認此欄位的格式或數值。')));
+        saveFeedback = { error: true, message: issues.length ? '草稿未儲存，請修正以下欄位。' : `草稿未儲存。${facts.message}`, issues };
+      } else state.error = facts;
       if (facts.unknown) state.pending = operation;
       else state.pending = null;
       if (facts.code === 'REVISION_CONFLICT') state.conflict = { latest: null };
@@ -240,13 +303,36 @@ export async function mountPublisher({ root, api, navigate, session }) {
   async function save() {
     if (state.busy || state.pending || state.conflict) return false;
     const form = root.querySelector('[data-pub-form="draft"]');
-    if (form && !form.reportValidity()) return false;
+    const issues = Array.from(form?.elements ?? [])
+      .filter(control => control.dataset.pubField && control.willValidate && !control.validity.valid)
+      .map(control => {
+        const { badInput, rangeUnderflow, rangeOverflow, stepMismatch, typeMismatch } = control.validity;
+        let message = '請確認格式或填寫方式。';
+        if (badInput) message = '請輸入有效的數字或日期。';
+        else if (rangeUnderflow) message = `請輸入 ${control.min} 以上的數值。`;
+        else if (rangeOverflow) message = `請輸入 ${control.max} 以下的數值。`;
+        else if (stepMismatch) message = Number(control.step) === 1 ? '請輸入整數。' : '請確認小數位數。';
+        else if (typeMismatch && control.type === 'email') message = '請確認 Email 格式。';
+        return saveIssue(control.dataset.pubField, message);
+      });
     if (state.rawFloors != null) {
       try { state.work.floors = parseFloors(state.rawFloors); }
-      catch (error) { state.error = { message: error.message, details: [] }; render(); return false; }
+      catch (error) { issues.push(saveIssue('floors', error.message)); }
+    }
+    if (issues.length) {
+      saveFeedback = { error: true, message: '草稿未儲存，請修正以下欄位。', issues };
+      updateSaveFeedback();
+      return false;
     }
     const patch = buildDraftPatch(state.row, state.work);
-    if (!Object.keys(patch).length) { state.notice = '目前內容已儲存，沒有新的修改。'; state.dirty = false; render(); return true; }
+    if (!Object.keys(patch).length) {
+      state.rawFloors = null;
+      state.dirty = false;
+      updateSaveState();
+      saveFeedback = { message: '目前內容已儲存，沒有新的修改。', issues: [] };
+      updateSaveFeedback();
+      return true;
+    }
     return execute({ kind: 'save', method: 'PATCH', path: `${idPath()}/work-version`, body: { expectedRevision: state.row.revision, patch }, headers: { 'Idempotency-Key': crypto.randomUUID() } });
   }
   async function upload(files) {
@@ -315,6 +401,11 @@ export async function mountPublisher({ root, api, navigate, session }) {
       }
     }
     markDirty();
+    if (saveFeedback) {
+      const issues = saveFeedback.issues.filter(issue => issue.field !== path);
+      saveFeedback = issues.length ? { ...saveFeedback, issues } : null;
+      updateSaveFeedback();
+    }
     const count = root.querySelector(`[data-pub-count="${CSS.escape(path)}"]`); if (count) count.textContent = `${visibleCharacters(node.value)} / ${node.dataset.pubLimit} 字`;
     if (redraw) render();
   }
@@ -331,10 +422,13 @@ export async function mountPublisher({ root, api, navigate, session }) {
     else if (action === 'create') await execute({ kind: 'create', method: 'POST', path: '/api/v1/me/listings', body: { draft: {} }, headers: { 'Idempotency-Key': crypto.randomUUID() } });
     else if (action === 'retry' && state.pending) await execute(state.pending);
     else if (action === 'back') { if (state.dirty && !window.confirm('尚未儲存的修改會被放棄。確定返回房源列表？')) return; state.view = 'list'; state.dirty = false; state.error = null; state.notice = ''; await loadList(); }
-    else if (['step', 'next', 'previous', 'issue'].includes(action)) {
+    else if (action === 'save-conflict') focusEditorTarget(root.querySelector('[data-pub-action="latest"], [data-pub-action="rebase"]'));
+    else if (['step', 'next', 'previous', 'issue', 'save-issue'].includes(action)) {
+      const jumpToIssue = action === 'issue' || action === 'save-issue';
+      const previousStep = state.step;
       state.step = action === 'next' ? Math.min(4, state.step + 1) : action === 'previous' ? Math.max(0, state.step - 1) : Number(node.dataset.step);
-      render();
-      if (action === 'issue') root.querySelector(`[data-pub-field="${CSS.escape(node.dataset.field)}"]`)?.focus();
+      if (!jumpToIssue || state.step !== previousStep) render();
+      if (jumpToIssue) focusEditorTarget(fieldControl(node.dataset.field) ?? root.querySelector('.pui-steps [aria-current="step"]'));
       else root.querySelector('.pui-steps')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
     } else if (action === 'clear-service') { state.work.serviceFeeDescription = null; markDirty(); render(); }
     else if (action === 'preview') {
@@ -366,9 +460,11 @@ export async function mountPublisher({ root, api, navigate, session }) {
       try { state.conflict.latest = (await api(idPath(), { signal: abort.signal })).data.listing; } catch (error) { state.error = errorFacts(error); } render();
     } else if (action === 'rebase') {
       const patch = buildDraftPatch(state.row, state.work), latest = state.conflict.latest;
+      saveFeedback = null;
       state.row = clone(latest); state.work = { ...clone(latest), ...patch }; state.conflict = null; state.error = null; state.preview = null; state.dirty = Object.keys(patch).length > 0; state.notice = '已保留你的修改，請檢查後重新儲存；尚未寫入伺服器。'; render();
     } else if (action === 'discard') {
       if (!window.confirm('放棄本頁修改並使用伺服器最新內容？')) return;
+      saveFeedback = null;
       state.row = state.conflict.latest; state.work = clone(state.row); state.rawFloors = null; state.dirty = false; state.conflict = null; state.error = null; render();
     } else if (action === 'logout') {
       try { await api('/web/auth/logout', { method: 'POST' }); navigate('/publisher'); }
@@ -378,7 +474,15 @@ export async function mountPublisher({ root, api, navigate, session }) {
   async function onSubmit(event) {
     const form = event.target.closest('[data-pub-form]'); if (!form) return; event.preventDefault();
     if (state.busy || state.pending) return;
-    if (form.dataset.pubForm === 'draft') { await save(); return; }
+    if (form.dataset.pubForm === 'draft') {
+      const saved = await save();
+      if (!saved) {
+        const feedback = root.querySelector('[data-pub-save-feedback]:not(:empty)');
+        feedback?.focus({ preventScroll: true });
+        feedback?.scrollIntoView({ block: 'nearest' });
+      } else root.querySelector('[data-pub-form="draft"] button[type="submit"]')?.focus({ preventScroll: true });
+      return;
+    }
     const data = new FormData(form), email = String(data.get('email') ?? '').trim(), password = String(data.get('password') ?? '');
     state.busy = true; state.error = null;
     const submit = form.querySelector('button[type="submit"]'); if (submit) { submit.disabled = true; submit.textContent = '處理中…'; }

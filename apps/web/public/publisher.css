@@ -15,3 +15,41 @@
 .pui-staging-reference summary { cursor: pointer; }
 .pui-staging-reference p { margin-block: .4rem; }
 .pui-staging-reference code { overflow-wrap: anywhere; }
+
+.pui-save-bar { flex-wrap: wrap; }
+.pui-save-bar > .pui-save-feedback {
+  display: block;
+  flex: 0 0 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid #bfd4ce;
+  border-radius: 8px;
+  background: #edf6f2;
+  color: #245443;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.pui-save-bar > .pui-save-feedback:empty { display: none; }
+.pui-save-feedback.is-error {
+  border-color: #e4b9ae;
+  background: #fff3ef;
+  color: #7d3427;
+}
+.pui-save-feedback p { margin: 0; }
+.pui-save-feedback ul {
+  margin: 4px 0 0;
+  padding-inline-start: 18px;
+  max-height: 6.5rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.pui-save-feedback .pui-link {
+  min-height: 28px;
+  margin-inline-end: 8px;
+  color: inherit;
+  font-size: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pui-save-feedback > .pui-button { margin-top: 6px; }
+.pui [data-pub-field][aria-invalid="true"] { border-color: #a34b3b; }
