@@ -9,24 +9,43 @@ class ResetError extends Error {}
 
 /** Accept only the named staging database on the selected Render PostgreSQL instance. */
 export function parseStagingConnection(serviceId: string, databaseUrl: string): ClientConfig {
-  const invalid = () => new ResetError("請從 xinan-staging-db 複製 Service ID 與 External Database URL，並確認兩者屬於同一個資料庫。");
+  const service = serviceId.trim();
+  if (!/^dpg-[a-z0-9]+-[a-z0-9]+$/.test(service)) {
+    throw new ResetError("[資料庫識別碼] 請複製 xinan-staging-db 的 Service ID，並搭配同一個資料庫的 External Database URL。");
+  }
+  const invalid = () => new ResetError("[連線網址] 請從 xinan-staging-db 的 Connect 複製完整 External Database URL。");
   let url: URL;
   try { url = new URL(databaseUrl.trim()); }
   catch { throw invalid(); }
-  const service = serviceId.trim();
   const host = url.hostname.toLowerCase();
   const externalHost = /^dpg-[a-z0-9]+-[a-z0-9]+\.(?:[a-z0-9-]+-)?postgres\.render\.com$/;
-  if (!/^dpg-[a-z0-9]+-[a-z0-9]+$/.test(service) || !host.startsWith(`${service}.`) || !externalHost.test(host) ||
-      !["postgres:", "postgresql:"].includes(url.protocol) || url.pathname !== `/${stagingDatabaseName}` ||
+  if (!externalHost.test(host) || !["postgres:", "postgresql:"].includes(url.protocol) ||
       (url.port && url.port !== "5432") || !url.username || !url.password || url.hash ||
       [...url.searchParams].some(([key, value]) => key !== "sslmode" || !["require", "verify-full"].includes(value))) {
     throw invalid();
+  }
+  if (!host.startsWith(`${service}.`) || url.pathname !== `/${stagingDatabaseName}`) {
+    throw new ResetError("[資料庫不符] 請確認 Service ID 與 External Database URL 都是從 xinan-staging-db 複製的。");
   }
   try {
     return { host, port: 5432, user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
       database: stagingDatabaseName, ssl: { rejectUnauthorized: true, servername: host },
       connectionTimeoutMillis: 8000, statement_timeout: 8000 };
   } catch { throw invalid(); }
+}
+
+function connectionFailure(error: unknown) {
+  const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+  if (code === "28P01") {
+    return new ResetError("[資料庫驗證] Render 拒絕了資料庫連線憑證。請回到 xinan-staging-db 的 Connect 重新複製 External Database URL。");
+  }
+  if (/^(ERR_TLS_|CERT_|UNABLE_TO_VERIFY_|SELF_SIGNED_|DEPTH_ZERO_)/.test(code)) {
+    return new ResetError("[TLS 憑證] 無法驗證 Render 資料庫的連線憑證。請核對 External Database URL 與 Mac 的憑證信任設定。");
+  }
+  if (code === "28000" || code === "ETIMEDOUT" || code === "ENETUNREACH" || code === "ECONNREFUSED") {
+    return new ResetError("[外部連線] Render 資料庫無法從這台 Mac 連線。請確認資料庫是 Available，並核對 Networking 的 IP 存取設定。");
+  }
+  return new ResetError("[外部連線] 無法安全連到 Render 預備庫。請核對 External Database URL 與資料庫的 IP 存取設定。");
 }
 
 /** The operator has already confirmed the database and owns the original email account. */
@@ -83,10 +102,14 @@ async function run() {
   const fields = Buffer.concat(chunks).toString("utf8").split("\0");
   if (fields.length !== 7 || fields[6] !== "") throw new ResetError("請從重設流程的終端機指令啟動。");
   const [serviceId, databaseUrl, email, draftTitle, password, confirmation] = fields;
-  if (password !== confirmation) throw new ResetError("兩次新密碼不一致。請重新執行重設流程。");
+  if (password !== confirmation) throw new ResetError("[密碼確認] 兩次新密碼不一致。請重新執行重設流程。");
+  const credentials = registerSchema.safeParse({ email, password });
+  if (!credentials.success) throw new ResetError("[會員資料] 請核對原註冊 Email 與新密碼長度是否為 12～128 字元。");
   const client = new Client(parseStagingConnection(serviceId, databaseUrl));
   try {
-    await client.connect().catch(() => { throw new ResetError("無法安全連線到 Render 預備庫。請核對外部連線網址與資料庫的 IP 存取設定。"); });
+    console.log("正在連線 Render 預備資料庫…");
+    await client.connect().catch(error => { throw connectionFailure(error); });
+    console.log("已連線，正在核對原帳號和草稿…");
     await resetPublisherPassword(client, { email, draftTitle, password });
     console.log("重設成功。請在刊登工作台用原 Email 和新密碼登入，確認原草稿可編輯。");
   } finally { await client.end().catch(() => undefined); }
