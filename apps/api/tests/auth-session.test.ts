@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,6 +126,25 @@ test("staging reset accepts only the matching Render database and validates TLS"
   for (const invalid of [url.replace(id, "dpg-elsewhere-a"), url.replace(stagingDatabaseName, "production"),
     url.replace(".render.com", ".render.com.example.invalid"), `${url}?sslmode=disable`]) {
     expect(() => parseStagingConnection(id, invalid)).toThrow(/External Database URL/);
+  }
+});
+
+test("staging operator commands run when invoked through a temporary path alias", () => {
+  const alias = join(root, "checkout-alias");
+  symlinkSync(fileURLToPath(new URL("../../../", import.meta.url)), alias);
+  const fields = ["dpg-synthetic-a", "invalid-database-url", "isolated-test@example.test"];
+  const commands = [
+    { file: "delete-staging-test-account.ts", args: ["preview", "123"], input: fields },
+    { file: "reset-staging-publisher-password.ts", args: [], input: [...fields, "123", password, password] },
+  ];
+  for (const item of commands) {
+    const result = spawnSync(process.execPath, ["--import", "tsx", join(alias, "apps/api/scripts", item.file), ...item.args], {
+      input: [...item.input, ""].join("\0"), encoding: "utf8", timeout: 5000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("[連線網址]");
+    expect(result.stdout).toBe("");
   }
 });
 

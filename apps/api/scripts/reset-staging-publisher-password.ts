@@ -1,4 +1,5 @@
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import argon2 from "argon2";
 import { Client, type ClientConfig } from "pg";
 import { registerSchema } from "../src/modules/auth/auth.schema.js";
@@ -6,6 +7,14 @@ import { registerSchema } from "../src/modules/auth/auth.schema.js";
 export const stagingDatabaseName = "xinan_staging_db";
 
 class ResetError extends Error {}
+
+export function isDirectInvocation(moduleUrl: string) {
+  if (!process.argv[1]) return false;
+  try {
+    // On macOS a temporary path can be spelled /var/... or /private/var/....
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(moduleUrl));
+  } catch { return false; }
+}
 
 /** Accept only the named staging database on the selected Render PostgreSQL instance. */
 export function parseStagingConnection(serviceId: string, databaseUrl: string): ClientConfig {
@@ -115,7 +124,7 @@ async function run() {
   } finally { await client.end().catch(() => undefined); }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isDirectInvocation(import.meta.url)) {
   try { await run(); }
   catch (error) {
     console.error(error instanceof ResetError ? error.message : "重設未完成。請保留這行結果，並由預備庫管理者核對連線與資料庫狀態。");

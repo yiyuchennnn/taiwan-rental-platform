@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
-import { pathToFileURL } from "node:url";
 import { Client } from "pg";
 import { registerSchema } from "../src/modules/auth/auth.schema.js";
-import { parseStagingConnection, stagingDatabaseName } from "./reset-staging-publisher-password.js";
+import { isDirectInvocation, parseStagingConnection, stagingDatabaseName } from "./reset-staging-publisher-password.js";
 
 class AccountRemovalError extends Error {}
 
@@ -123,7 +122,7 @@ async function run() {
   } finally { await client.end().catch(() => undefined); }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isDirectInvocation(import.meta.url)) {
   try { await run(); }
   catch (error) {
     console.error(error instanceof AccountRemovalError ? error.message : "清除未完成。請由預備庫管理人員核對資料與連線狀態。");

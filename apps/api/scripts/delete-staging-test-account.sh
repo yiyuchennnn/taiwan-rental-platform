@@ -20,6 +20,10 @@ run_account_cleanup() {
 }
 
 deletion_receipt="$(run_account_cleanup preview "$1")"
+if [[ ! $deletion_receipt =~ ^[a-f0-9]{64}$ ]]; then
+  printf '沒有收到有效的預檢結果。清除作業已停止。\n' >&2
+  exit 1
+fi
 IFS= read -r -p '確認永久清除上述預備資料，請輸入 DELETE: ' confirm_deletion </dev/tty
 if [[ $confirm_deletion != DELETE ]]; then
   printf '已結束預檢。\n'
