@@ -12,11 +12,14 @@ import { ArticleDraftError, createPublicArticleService, type ArticleReleaseSourc
 import { readGuardedPublicListing } from "../modules/listings/public-listing.service.js";
 import { DraftError } from "../modules/listings/draft.service.js";
 import { createWebSession } from "./web-session.js";
+import { createStagingReviewRouter } from "./staging-review.routes.js";
+import type { StagingReviewConfig } from "../modules/listings/staging-review.service.js";
 
 export interface WebOptions {
   origin: string;
   staging?: boolean;
   stagingAccessPassword?: string;
+  stagingReview?: StagingReviewConfig;
 }
 
 const webRoot = fileURLToPath(new URL("../../../web/", import.meta.url));
@@ -25,7 +28,7 @@ const escape = (text: string) => text.replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[char]!);
 
-type Page = "renter" | "publisher" | "article" | "article-reader";
+type Page = "renter" | "publisher" | "article" | "article-reader" | "staging-review";
 
 function shell(title: string, body: string, page: Page, staging: boolean, articlesEnabled: boolean) {
   const style = page === "article" ? "article-workspace" : page;
@@ -52,6 +55,9 @@ export function attachWeb(
   articleRelease?: ArticleReleaseSource,
 ) {
   const { origin, staging = false } = options;
+  if (options.stagingReview && (!staging || !options.stagingAccessPassword)) {
+    throw new Error("Staging review requires the private staging access gate");
+  }
   const session = createWebSession(db, origin);
   const html = (title: string, body: string, page: Page) => shell(title, body, page, staging, Boolean(articleRelease));
   const renderPath = join(webRoot, "src", "renter-pages.mjs");
@@ -67,6 +73,14 @@ export function attachWeb(
   app.use("/assets", express.static(join(webRoot, "public"), { dotfiles: "deny", index: false, redirect: false, maxAge: "5m" }));
   app.use("/web/auth", session.router);
   app.use("/api/v1", session.cookieBridge);
+  if (options.stagingReview) {
+    app.use("/api/v1/staging/review", createStagingReviewRouter(db, options.stagingReview));
+    app.get("/staging/review", (req, res) => {
+      session.setCsrf(req, res);
+      res.setHeader("Cache-Control", "private, no-store");
+      res.type("html").send(html("預備刊登查核", '<div id="publisher-root"><p role="status">正在載入指定的預備案件。</p><noscript>請啟用 JavaScript 以使用查核工作台。</noscript></div>', "staging-review"));
+    });
+  }
   app.get("/web/regions", async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ data: { regions: await regions() } });

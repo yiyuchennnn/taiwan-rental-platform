@@ -39,6 +39,9 @@ if (root) {
       if (root.closest('[data-page="article"]')) {
         const { mountArticleWorkspace } = await import("./article-workspace.js");
         await mountArticleWorkspace({ root, api, session, navigate });
+      } else if (root.closest('[data-page="staging-review"]')) {
+        const { mountStagingReview } = await import("./staging-review.js");
+        await mountStagingReview({ root, api, session });
       } else {
         const { mountPublisher } = await import("./publisher.js");
         await mountPublisher({ root, api, session, navigate });

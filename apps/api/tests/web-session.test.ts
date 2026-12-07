@@ -85,3 +85,48 @@ test("staging access preserves browser CSRF, session cookies and trusted automat
   await http.get("/api/v1/me/listings").set("Authorization", bearer).expect(401);
   await http.get("/api/v1/me/listings").set("Authorization", bearer).set("X-Staging-Access", stagingAccessPassword).expect(200);
 });
+
+test("review access is scoped to the configured staging reviewer and does not change listing publication", async () => {
+  const stagingAccessPassword = randomBytes(24).toString("base64url");
+  const member = (part: string) => ({ email: `${part}-${randomUUID()}@${fixture.emailDomain}`, password: "IsolatedReviewPassword123!" });
+  const owner = member("owner"), reviewer = member("reviewer");
+  const setup = request(fixture.app);
+  await setup.post("/api/v1/auth/register").send(owner).expect(201);
+  const registered = await setup.post("/api/v1/auth/register").send(reviewer).expect(201);
+  const ownerLogin = await setup.post("/api/v1/auth/login").send(owner).expect(200);
+  const bearer = `Bearer ${ownerLogin.body.data.accessToken}`;
+  const created = await setup.post("/api/v1/me/listings").set("Authorization", bearer).set("Idempotency-Key", randomUUID())
+    .send({ draft: fixture.draft }).expect(201);
+  const listingId = created.body.data.operation.resourceId;
+  const stagingReview = {
+    caseReference: "isolated-case", policyReference: "isolated-policy", listingId, reviewerUserId: registered.body.data.user.id,
+    expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+  };
+  const web = { origin, staging: true, stagingAccessPassword };
+  await request(fixture.createApplication({ web })).get("/staging/review").auth("xinan-staging", stagingAccessPassword).expect(404);
+  expect(() => fixture.createApplication({ web: { origin, staging: true, stagingReview } })).toThrow(/private staging access/);
+
+  const app = fixture.createApplication({ web: { ...web, stagingReview } });
+  const router = "/api/v1/staging/review";
+  await request(app).get(router).expect(401);
+  await request(app).get(router).set("Authorization", bearer).set("X-Staging-Access", stagingAccessPassword).expect(404);
+
+  const browser = request.agent(app);
+  const basic = `Basic ${Buffer.from(`xinan-staging:${stagingAccessPassword}`).toString("base64")}`;
+  const workspace = await browser.get("/staging/review").set("Authorization", basic).expect(200);
+  expect(workspace.text).toContain('data-page="staging-review"');
+  expect(workspace.text).not.toContain(fixture.draft.address.addressLine);
+  const login = await browser.post("/web/auth/login").set("Authorization", basic).set("Origin", origin)
+    .set("X-CSRF-Token", csrfFrom(workspace)).send(reviewer).expect(200);
+  const csrf = csrfFrom(login);
+  const before = await browser.get(router).set("Authorization", basic).expect(200);
+  const approve = () => browser.post(`${router}/decisions`).set("Authorization", basic).set("Origin", origin)
+    .send({ expectedRevision: before.body.data.listingRevision, kind: "PHONE", action: "APPROVE", reference: "isolated-phone-1", password: reviewer.password, confirmed: true });
+  await approve().expect(403);
+  const approved = await approve().set("X-CSRF-Token", csrf).expect(200);
+  expect(approved.body.data.review.phone).toBe("VERIFIED");
+  expect(JSON.stringify(approved.body)).not.toContain(fixture.draft.contactPhone);
+  const listing = await fixture.db.listing.findUniqueOrThrow({ where: { id: listingId } });
+  expect(listing.status).toBe("DRAFT");
+  expect(await fixture.db.listingPublication.count({ where: { listingId } })).toBe(0);
+});

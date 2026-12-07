@@ -40,6 +40,7 @@ export type ListingVerificationSourcePolicy = (
 type Subject = Binding & { listingId: string; revision: number };
 type DecisionInput = { source: ListingVerificationSource; decidedAt: Date };
 type AuthorityContext = Parameters<ListingVerificationSourcePolicy>[1];
+type ReviewActorLock = (tx: Prisma.TransactionClient, ownerId: string) => Promise<void>;
 
 export type ListingVerificationFacts = {
   sourceReference: string;
@@ -74,7 +75,7 @@ function bind(row: Listing, kind: ListingVerificationKind, scopeId: string, valu
   };
 }
 
-async function currentBindings(tx: Prisma.TransactionClient, row: Listing) {
+export async function readListingVerificationBindings(tx: Prisma.TransactionClient, row: Listing) {
   const result = new Map<ListingVerificationKind, Binding>();
   const owner = await tx.user.findUnique({ where: { id: row.publisherId }, select: { email: true, isActive: true } });
   if (!owner?.isActive || row.status === "DELETED") return result;
@@ -121,7 +122,7 @@ const bindingOf = ({ ownerId, scopeId, kind, subjectDigest, boundRevision }: Lis
 export function createListingVerificationEvidenceReader(authorizeSource: ListingVerificationSourcePolicy): ListingVerificationReader {
   return async (tx: Prisma.TransactionClient, row: Listing, at: Date): Promise<ListingVerificationFacts | null> => {
     if (!instant(at)) return null;
-    const bindings = await currentBindings(tx, row);
+    const bindings = await readListingVerificationBindings(tx, row);
     const applicable = await Promise.all(KINDS.map(async kind => {
       const target = bindings.get(kind);
       if (!target) return null;
@@ -174,7 +175,7 @@ export function createListingVerificationService(
   clock: () => Date = () => new Date(),
 ) {
   async function subject(tx: Prisma.TransactionClient, row: Listing, kind: ListingVerificationKind): Promise<Subject | null> {
-    const binding = (await currentBindings(tx, row)).get(kind);
+    const binding = (await readListingVerificationBindings(tx, row)).get(kind);
     return binding ? { ...binding, listingId: row.id, revision: row.revision } : null;
   }
 
@@ -207,8 +208,9 @@ export function createListingVerificationService(
         return row ? subject(tx, row, kind) : null;
       });
     },
-    async approve(expected: Subject, input: DecisionInput & { expiresAt: Date | null }) {
+    async approve(expected: Subject, input: DecisionInput & { expiresAt: Date | null }, options: { lockActor?: ReviewActorLock } = {}) {
       return db.$transaction(async tx => {
+        await options.lockActor?.(tx, expected.ownerId);
         await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${expected.ownerId} FOR UPDATE`;
         await tx.$queryRaw`SELECT id FROM "Listing" WHERE id = ${expected.listingId} AND "publisherId" = ${expected.ownerId} FOR UPDATE`;
         const row = await tx.listing.findFirst({ where: { id: expected.listingId, publisherId: expected.ownerId } });
@@ -223,13 +225,38 @@ export function createListingVerificationService(
         });
       });
     },
-    async revoke(decisionId: string, input: DecisionInput) {
+    async revoke(decisionId: string, input: DecisionInput, options: {
+      lockActor?: ReviewActorLock;
+      expected?: { listingId: string; revision: number };
+      requireCurrent?: true;
+    } = {}) {
       return db.$transaction(async tx => {
         const target = await tx.listingVerificationDecision.findUnique({ where: { id: decisionId } });
         if (!target || target.revokesId || !instant(input.decidedAt) || input.decidedAt < target.decidedAt) {
           throw new ListingVerificationError("INVALID_DECISION");
         }
+        await options.lockActor?.(tx, target.ownerId);
         await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${target.ownerId} FOR UPDATE`;
+        if (options.expected) {
+          const { listingId, revision } = options.expected;
+          await tx.$queryRaw`SELECT id FROM "Listing" WHERE id = ${listingId} AND "publisherId" = ${target.ownerId} FOR UPDATE`;
+          const row = await tx.listing.findFirst({ where: { id: listingId, publisherId: target.ownerId } });
+          const current = row && await subject(tx, row, target.kind);
+          if (!current || current.revision !== revision || current.scopeId !== target.scopeId || current.subjectDigest !== target.subjectDigest) {
+            throw new ListingVerificationError("SUBJECT_CHANGED");
+          }
+        }
+        if (options.requireCurrent) {
+          const latest = await tx.listingVerificationDecision.findFirst({
+            where: {
+              ...bindingOf(target), sourceType: target.sourceType, sourceAuthority: target.sourceAuthority,
+              sourceActorReference: target.sourceActorReference, revokesId: null,
+            },
+            orderBy: [{ decidedAt: "desc" }, { sequence: "desc" }],
+            select: { id: true, revocations: { take: 1, select: { id: true } } },
+          });
+          if (latest?.id !== target.id || latest.revocations.length) throw new ListingVerificationError("SUBJECT_CHANGED");
+        }
         return record(tx, {
           ...bindingOf(target), action: "REVOKE", source: input.source, decidedAt: input.decidedAt,
           at: clock(), expiresAt: null, revokesId: target.id,

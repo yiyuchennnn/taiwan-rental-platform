@@ -1,0 +1,106 @@
+.sreview {
+  max-width: 54rem;
+  width: calc(100% - 2rem);
+  margin-inline: auto;
+  padding-block: clamp(2rem, 5vw, 4rem);
+}
+.sreview [hidden] { display: none; }
+.sreview-heading h1 {
+  margin: 0;
+  font-size: clamp(1.75rem, 4vw, 2.35rem);
+  line-height: 1.25;
+  letter-spacing: -.02em;
+}
+.sreview-heading p { margin: .65rem 0 1.5rem; color: var(--muted); }
+.sreview-status {
+  margin-bottom: 1rem;
+  padding: .75rem .95rem;
+  color: var(--hero);
+  background: var(--soft);
+  border-radius: .65rem;
+}
+.sreview-case, .sreview-decision {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .85rem;
+  overflow: hidden;
+}
+.sreview-case-header {
+  padding: clamp(1rem, 2.75vw, 1.5rem);
+  display: flex;
+  gap: .8rem 2rem;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.sreview-case-header h2 {
+  margin: 0;
+  font-size: 1.2rem;
+  overflow-wrap: anywhere;
+}
+.sreview-case-header p { margin: .35rem 0 0; color: var(--muted); font-size: .9rem; }
+.sreview-closed { margin: 0; padding: 0 clamp(1rem, 2.75vw, 1.5rem) 1rem; color: var(--muted); }
+.sreview-fields { margin: 0; }
+.sreview-fields > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem 1rem;
+  padding: .8rem clamp(1rem, 2.75vw, 1.5rem);
+  border-top: 1px solid var(--line);
+}
+.sreview-fields dt { font-weight: 650; }
+.sreview-fields dd {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem .75rem;
+}
+.sreview-badge {
+  margin: 0;
+  padding: .15rem .55rem;
+  border-radius: .4rem;
+  color: var(--hero);
+  background: var(--soft);
+  font-size: .9rem;
+  font-weight: 650;
+}
+.sreview-badge[data-passed] { color: #164a33; background: #e7f4eb; }
+.sreview-actions { margin-top: 1rem; }
+.sreview-actions button, .sreview-actions a, .sreview-fields button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: .45rem .85rem;
+  border: 1px solid var(--brand);
+  border-radius: .55rem;
+  background: var(--surface);
+  color: var(--brand);
+  cursor: pointer;
+  text-decoration: none;
+  font-weight: 650;
+}
+.sreview-actions button:hover, .sreview-actions a:hover, .sreview-fields button:hover { background: var(--soft); }
+.sreview-actions button:disabled { opacity: .65; cursor: wait; }
+.sreview-decision { margin-top: 1rem; padding: clamp(1rem, 2.75vw, 1.5rem); }
+.sreview-decision h2 { margin: 0; font-size: 1.2rem; }
+.sreview-decision p { margin: .3rem 0 1rem; color: var(--muted); }
+.sreview-decision label { display: block; font-weight: 650; }
+.sreview-decision input:not([type="checkbox"]) {
+  display: block;
+  width: min(100%, 30rem);
+  min-height: 44px;
+  margin: .25rem 0 .5rem;
+  padding: .45rem .65rem;
+  border: 1px solid var(--muted);
+  border-radius: .4rem;
+  color: var(--ink);
+  background: var(--surface);
+}
+.sreview-decision .sreview-hint { margin-top: 0; font-size: .9rem; }
+.sreview-decision .sreview-confirm { display: flex; align-items: baseline; gap: .5rem; padding-block: .65rem; }
+.sreview-decision .sreview-actions { display: flex; gap: .55rem; flex-wrap: wrap; }
+.sreview-decision .sreview-actions button[type="submit"] { background: var(--brand); color: var(--surface); }
+.sreview-decision .sreview-actions button[type="submit"]:hover { background: var(--hero); }
