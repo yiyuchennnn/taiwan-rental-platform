@@ -1,11 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { expect, test, vi } from "vitest";
-import { seedAdministrativeData } from "../prisma/seed-data.js";
 import { checkStagingListing } from "../scripts/check-staging-listing.js";
 import { createApp } from "../src/app-factory.js";
+import { ensureStagingAdministrativeData } from "../src/lib/administrative-data.js";
 import { isolatedDatabase } from "./helpers/isolated-database.js";
 
 test("staging preflight reports Taiwan catalogue coverage independently of open-city policy", async () => {
@@ -35,9 +34,14 @@ test("staging preflight reports Taiwan catalogue coverage independently of open-
       metadata: "PARTIAL", cities: 1, districts: 0, openCities: 1, openCitiesWithDistricts: 0,
     });
 
-    const bundle = new URL("../prisma/data/taiwan-districts.json", import.meta.url);
-    await seedAdministrativeData(fixture.db, JSON.parse(await readFile(bundle, "utf8")));
-    await fixture.db.city.update({ where: { code: "63000" }, data: { publicationPolicy: "OPEN" } });
+    const approvedCity = { code: "63000", name: "原有臺北市設定", isEnabled: true, publicationPolicy: "OPEN" };
+    await fixture.db.city.create({ data: approvedCity });
+    expect(await ensureStagingAdministrativeData(fixture.db)).toEqual({ addedCities: 21, addedDistricts: 368 });
+    expect(await ensureStagingAdministrativeData(fixture.db)).toEqual({ addedCities: 0, addedDistricts: 0 });
+    expect(await fixture.db.city.findUniqueOrThrow({ where: { code: approvedCity.code } })).toEqual(approvedCity);
+    const district = await fixture.db.district.findFirstOrThrow({ where: { cityCode: approvedCity.code } });
+    await fixture.db.district.delete({ where: { cityCode_code: { cityCode: district.cityCode, code: district.code } } });
+    expect(await ensureStagingAdministrativeData(fixture.db)).toEqual({ addedCities: 0, addedDistricts: 1 });
     const ready = await check();
     expect(ready.regionCatalogue).toEqual({
       metadata: "READY", cities: 23, districts: 368, openCities: 2, openCitiesWithDistricts: 1,

@@ -88,8 +88,22 @@ try {
   await saveFeedback.getByText("草稿已儲存。", { exact: true }).waitFor();
   await publisher.setViewportSize({ width: 1440, height: 940 });
 
+  const { address, ...draftFields } = fixture.draft;
+  const addressControl = field => publisher.locator(`[data-pub-field="address.${field}"]`);
+  const city = addressControl("cityCode");
+  const district = addressControl("districtCode");
+  assert.equal(await district.locator('option:not([value=""])').count(), 0);
+  await city.selectOption({ label: "隔離縣市" });
+  await district.selectOption({ label: "隔離區" });
+  await addressControl("addressKind").selectOption(address.addressKind);
+  await addressControl("roomIdentifierSource").selectOption(address.roomIdentifierSource);
+  await addressControl("addressLine").fill(address.addressLine);
+  await addressControl("roomNumber").fill(address.roomNumber);
+  await saveDraft.click();
+  await saveFeedback.getByText("草稿已儲存。", { exact: true }).waitFor();
+
   // Fill the remaining repetitive fixture fields through the same authenticated
-  // browser transport. The actual save, upload, preview and publish below are UI actions.
+  // browser transport. Address values are already saved through the editor.
   const user = await fixture.db.user.findUniqueOrThrow({ where: { email } });
   const listing = await fixture.db.listing.findFirstOrThrow({ where: { publisherId: user.id } });
   await publisher.evaluate(async ({ id, revision, patch }) => {
@@ -97,9 +111,12 @@ try {
     await api(`/api/v1/me/listings/${id}/work-version`, {
       method: "PATCH", body: { expectedRevision: revision, patch }, headers: { "Idempotency-Key": crypto.randomUUID() },
     });
-  }, { id: listing.id, revision: listing.revision, patch: fixture.draft });
+  }, { id: listing.id, revision: listing.revision, patch: draftFields });
   await publisher.reload();
   await publisher.locator(action("open")).click();
+  for (const [field, value] of Object.entries(address)) {
+    assert.equal(await addressControl(field).inputValue(), value, `Saved address field ${field} should reload`);
+  }
   await publisher.locator(`${action("step")}[data-step="3"]`).click();
   await publisher.locator("[data-pub-rights]").check();
   await publisher.locator("[data-pub-upload]").setInputFiles(fixture.images.map((buffer, index) => ({ name: `synthetic-${index}.png`, mimeType: "image/png", buffer })));
@@ -300,7 +317,7 @@ try {
   assert.ok(await renter.locator("[data-contact-confirm]").isHidden());
   assert.equal((await renter.reload()).status(), 503);
   assert.deepEqual(pageErrors, []);
-  console.log("PASS: isolated publisher draft validation, scoped reviewer approval and revocation, versioned publication, mobile renter, map navigation and recovery, fee display and contact recheck");
+  console.log("PASS: isolated publisher draft validation and region selection, scoped reviewer approval and revocation, versioned publication, mobile renter, map navigation and recovery, fee display and contact recheck");
 } finally {
   await browser?.close();
   if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
