@@ -4,7 +4,7 @@ import type { PrismaClient } from "@prisma/client";
 import { createAccountRecoveryLimiter } from "../modules/accounts/recovery-limiter.js";
 import { createAuthControllers } from "../modules/auth/auth.controller.js";
 import { createAuthService } from "../modules/auth/auth.service.js";
-import { requireAuth } from "../modules/auth/require-auth.js";
+import { requireAuth, type AuthenticatedSession } from "../modules/auth/require-auth.js";
 import { createSessionService, sessionLifetimeSeconds } from "../modules/auth/session.service.js";
 
 function cookie(req: Request, name: string) {
@@ -14,7 +14,7 @@ function cookie(req: Request, name: string) {
 
 const safeToken = /^[A-Za-z0-9_-]{43}$/;
 
-export function createWebSession(db: PrismaClient, origin: string) {
+export function createWebSession(db: PrismaClient, origin: string, canOpenStagingReview?: (auth: AuthenticatedSession) => Promise<boolean>) {
   const url = new URL(origin);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (url.origin !== origin || (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))) {
@@ -75,7 +75,8 @@ export function createWebSession(db: PrismaClient, origin: string) {
     const token = cookie(req, sessionCookie);
     const current = token ? await sessions.authenticate(token) : null;
     if (!current && token) res.clearCookie(sessionCookie, { ...cookieOptions, httpOnly: true });
-    res.json({ data: { user: current?.user ?? null } });
+    const stagingReviewAvailable = current && canOpenStagingReview && await canOpenStagingReview(current).catch(() => false);
+    res.json({ data: { user: current?.user ?? null, ...(stagingReviewAvailable ? { stagingReviewAvailable: true } : {}) } });
   });
   router.post("/register", checkBrowser, throttle, controllers.register);
   router.post("/login", checkBrowser, throttle, controllers.login);

@@ -28,7 +28,8 @@ try {
   assert.equal((await fetch(`${origin}/`)).status, 401);
   assert.equal((await fetch(`${origin}/api/v1/health`)).status, 200);
   browser = await chromium.launch({ executablePath: process.env.XINAN_CHROMIUM_EXECUTABLE || undefined, headless: true });
-  const publisher = await browser.newPage({ viewport: { width: 1440, height: 940 }, httpCredentials });
+  const publisherContext = await browser.newContext({ viewport: { width: 1440, height: 940 }, httpCredentials });
+  const publisher = await publisherContext.newPage();
   publisher.setDefaultTimeout(12_000);
   const pageErrors = [];
   publisher.on("pageerror", error => pageErrors.push(error.message));
@@ -160,7 +161,19 @@ try {
     headers: { "X-Staging-Access": stagingAccessPassword },
   });
   assert.equal(ownerReview.status(), 404);
-  await reviewer.goto(`${origin}/staging/review`);
+  const ownerWorkspace = await publisherContext.newPage();
+  try {
+    await ownerWorkspace.goto(`${origin}/publisher`);
+    await ownerWorkspace.locator(action("open")).waitFor();
+    assert.equal(await ownerWorkspace.locator('a[href="/staging/review"]').count(), 0);
+  } finally {
+    await ownerWorkspace.close();
+  }
+  await reviewer.reload();
+  await reviewer.getByRole("heading", { name: "我的房源" }).waitFor();
+  const reviewLink = reviewer.getByRole("link", { name: "預備站查核", exact: true });
+  assert.equal(await reviewLink.getAttribute("href"), "/staging/review");
+  await reviewLink.click();
   await reviewer.getByRole("heading", { name: `案件 ${stagingReview.caseReference}`, exact: true }).waitFor();
   assert.ok(!(await reviewer.content()).includes(fixture.draft.address.addressLine));
   assert.ok(!(await reviewer.content()).includes(fixture.draft.contactPhone));
@@ -317,7 +330,7 @@ try {
   assert.ok(await renter.locator("[data-contact-confirm]").isHidden());
   assert.equal((await renter.reload()).status(), 503);
   assert.deepEqual(pageErrors, []);
-  console.log("PASS: isolated publisher draft validation and region selection, scoped reviewer approval and revocation, versioned publication, mobile renter, map navigation and recovery, fee display and contact recheck");
+  console.log("PASS: isolated publisher draft validation and region selection, scoped reviewer navigation, approval and revocation, versioned publication, mobile renter, map navigation and recovery, fee display and contact recheck");
 } finally {
   await browser?.close();
   if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

@@ -5,9 +5,8 @@ import { requireAuth, type AuthenticatedSession } from "../modules/auth/require-
 import { createSessionService, sessionLifetimeSeconds } from "../modules/auth/session.service.js";
 import { createStagingReviewService, StagingReviewError, type StagingReviewConfig } from "../modules/listings/staging-review.service.js";
 
-export function createStagingReviewRouter(db: PrismaClient, config: StagingReviewConfig) {
+export function createStagingReviewRouter(db: PrismaClient, config: StagingReviewConfig, service: ReturnType<typeof createStagingReviewService>) {
   const router = Router();
-  const service = createStagingReviewService(db, config);
   router.use(requireAuth(createSessionService(db, sessionLifetimeSeconds())));
 
   const endpoint = (action: (auth: AuthenticatedSession, body: unknown) => ReturnType<typeof service.read>): RequestHandler => async (req, res, next) => {

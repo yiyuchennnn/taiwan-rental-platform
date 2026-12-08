@@ -52,6 +52,8 @@ test("the one-case configuration is strict and never includes input values in er
 
 test("only the designated active reviewer can read a minimal case and explicitly approve a checked subject", async () => {
   const { db, service, reviewer, owner, listing, config, sessions } = await scenario();
+  await expect(service.canOpen(reviewer)).resolves.toBe(true);
+  await expect(service.canOpen(owner)).resolves.toBe(false);
   const preview = await service.read(reviewer);
   expect(preview).toEqual({ caseReference: config.caseReference, listingRevision: 1, listingState: "DRAFT", expiresAt: config.expiresAt,
     review: { email: "PENDING", publisher: "PENDING", phone: "PENDING", line: "MISSING_INPUT", address: "PENDING" } });
@@ -65,6 +67,7 @@ test("only the designated active reviewer can read a minimal case and explicitly
   expect(await db.listingVerificationDecision.count({ where: { ownerId: owner.user.id } })).toBe(0);
   expect((await service.decide(reviewer, { ...approval, kind: "PHONE" })).review.phone).toBe("VERIFIED");
   await sessions.revoke(reviewer.sessionId);
+  await expect(service.canOpen(reviewer)).resolves.toBe(false);
   await expect(service.decide(reviewer, { ...approval, kind: "EMAIL" })).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
   const saved = await db.listingVerificationDecision.findFirstOrThrow({ where: { ownerId: owner.user.id } });
   expect(saved).toMatchObject({ sourceActorReference: reviewer.user.id, kind: "PHONE", scopeId: listing.id, revokesId: null });
@@ -95,6 +98,7 @@ test("changing the listing revision, contact value or case deadline blocks stale
   const second = { ...approval, kind: "PHONE", expectedRevision: 2, reference: "record-002" };
   expect((await service.decide(reviewer, second)).review.phone).toBe("VERIFIED");
   setAt(new Date(config.expiresAt));
+  await expect(service.canOpen(reviewer)).resolves.toBe(false);
   expect((await service.read(reviewer)).review.phone).toBe("EXPIRED");
   await expect(service.decide(reviewer, { ...second, kind: "ADDRESS" })).rejects.toMatchObject({ code: "STAGING_REVIEW_EXPIRED" });
 });

@@ -13,7 +13,7 @@ import { readGuardedPublicListing } from "../modules/listings/public-listing.ser
 import { DraftError } from "../modules/listings/draft.service.js";
 import { createWebSession } from "./web-session.js";
 import { createStagingReviewRouter } from "./staging-review.routes.js";
-import type { StagingReviewConfig } from "../modules/listings/staging-review.service.js";
+import { createStagingReviewService, type StagingReviewConfig } from "../modules/listings/staging-review.service.js";
 
 export interface WebOptions {
   origin: string;
@@ -58,7 +58,8 @@ export function attachWeb(
   if (options.stagingReview && (!staging || !options.stagingAccessPassword)) {
     throw new Error("Staging review requires the private staging access gate");
   }
-  const session = createWebSession(db, origin);
+  const stagingReview = options.stagingReview ? createStagingReviewService(db, options.stagingReview) : undefined;
+  const session = createWebSession(db, origin, stagingReview?.canOpen);
   const html = (title: string, body: string, page: Page) => shell(title, body, page, staging, Boolean(articleRelease));
   const renderPath = join(webRoot, "src", "renter-pages.mjs");
   const articlePath = join(webRoot, "src", "article-reader.mjs");
@@ -73,8 +74,8 @@ export function attachWeb(
   app.use("/assets", express.static(join(webRoot, "public"), { dotfiles: "deny", index: false, redirect: false, maxAge: "5m" }));
   app.use("/web/auth", session.router);
   app.use("/api/v1", session.cookieBridge);
-  if (options.stagingReview) {
-    app.use("/api/v1/staging/review", createStagingReviewRouter(db, options.stagingReview));
+  if (options.stagingReview && stagingReview) {
+    app.use("/api/v1/staging/review", createStagingReviewRouter(db, options.stagingReview, stagingReview));
     app.get("/staging/review", (req, res) => {
       session.setCsrf(req, res);
       res.setHeader("Cache-Control", "private, no-store");

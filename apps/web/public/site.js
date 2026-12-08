@@ -34,7 +34,8 @@ const root = document.querySelector("#publisher-root");
 if (root) {
   const mount = async () => {
     try {
-      const session = (await api("/web/auth/me"))?.data?.user ?? null;
+      const account = (await api("/web/auth/me"))?.data;
+      const session = account?.user ?? null;
       const navigate = path => location.assign(path);
       if (root.closest('[data-page="article"]')) {
         const { mountArticleWorkspace } = await import("./article-workspace.js");
@@ -44,7 +45,7 @@ if (root) {
         await mountStagingReview({ root, api, session });
       } else {
         const { mountPublisher } = await import("./publisher.js");
-        await mountPublisher({ root, api, session, navigate });
+        await mountPublisher({ root, api, session, navigate, stagingReviewAvailable: account?.stagingReviewAvailable === true });
       }
     } catch {
       const message = document.createElement("p");

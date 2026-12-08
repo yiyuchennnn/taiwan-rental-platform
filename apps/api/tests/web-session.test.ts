@@ -113,11 +113,21 @@ test("review access is scoped to the configured staging reviewer and does not ch
 
   const browser = request.agent(app);
   const basic = `Basic ${Buffer.from(`xinan-staging:${stagingAccessPassword}`).toString("base64")}`;
+  const unassigned = request.agent(app);
+  const unassignedStart = await unassigned.get("/web/auth/me").set("Authorization", basic).expect(200);
+  expect(unassignedStart.body.data).toEqual({ user: null });
+  await unassigned.post("/web/auth/login").set("Authorization", basic).set("Origin", origin)
+    .set("X-CSRF-Token", csrfFrom(unassignedStart)).send(owner).expect(200);
+  const ownerStatus = await unassigned.get("/web/auth/me").set("Authorization", basic).expect(200);
+  expect(ownerStatus.body.data).not.toHaveProperty("stagingReviewAvailable");
+
   const workspace = await browser.get("/staging/review").set("Authorization", basic).expect(200);
   expect(workspace.text).toContain('data-page="staging-review"');
   expect(workspace.text).not.toContain(fixture.draft.address.addressLine);
   const login = await browser.post("/web/auth/login").set("Authorization", basic).set("Origin", origin)
     .set("X-CSRF-Token", csrfFrom(workspace)).send(reviewer).expect(200);
+  const reviewerStatus = await browser.get("/web/auth/me").set("Authorization", basic).expect(200);
+  expect(reviewerStatus.body.data).toEqual({ user: login.body.data.user, stagingReviewAvailable: true });
   const csrf = csrfFrom(login);
   const before = await browser.get(router).set("Authorization", basic).expect(200);
   const approve = () => browser.post(`${router}/decisions`).set("Authorization", basic).set("Origin", origin)

@@ -146,6 +146,20 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
     if (deadline <= at) throw new StagingReviewError(410, "STAGING_REVIEW_EXPIRED", "本次查核驗收期限已結束");
   }
 
+  async function canOpen(auth: AuthenticatedSession) {
+    if (auth.user.id !== reviewer || deadline <= clock()) return false;
+    try {
+      return await db.$transaction(async tx => {
+        await reviewerSession(tx, auth);
+        await listing(tx);
+        return true;
+      });
+    } catch (error) {
+      if (error instanceof StagingReviewError) return false;
+      throw error;
+    }
+  }
+
   async function decide(auth: AuthenticatedSession, input: unknown) {
     const value = decisionSchema.parse(input);
     const hasApproval = value.action === "APPROVE";
@@ -221,5 +235,5 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
     return read(auth);
   }
 
-  return { read, decide };
+  return { read, decide, canOpen };
 }
