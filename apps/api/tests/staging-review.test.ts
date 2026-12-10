@@ -103,6 +103,20 @@ test("changing the listing revision, contact value or case deadline blocks stale
   await expect(service.decide(reviewer, { ...second, kind: "ADDRESS" })).rejects.toMatchObject({ code: "STAGING_REVIEW_EXPIRED" });
 });
 
+test("publication review starts a new case scope and binds decisions to the reviewed revision", async () => {
+  const { db, service, reviewer, listing, config } = await scenario();
+  await service.decide(reviewer, { ...approval, kind: "EMAIL" });
+  const privacy = { ...approval, kind: "PUBLICATION_PRIVACY" };
+  await expect(service.decide(reviewer, privacy)).rejects.toMatchObject({ code: "STAGING_REVIEW_INVALID_STATE" });
+
+  const releaseReview = createStagingReviewService(db, { ...config, publicationReview: true });
+  expect((await releaseReview.read(reviewer)).review.email).toBe("PENDING");
+  expect((await releaseReview.decide(reviewer, privacy)).publicationReview?.privacy).toBe("VERIFIED");
+  await db.listing.update({ where: { id: listing.id }, data: { revision: 2, title: "更新後的房源標題" } });
+  expect((await releaseReview.read(reviewer)).publicationReview?.privacy).toBe("PENDING");
+  await expect(releaseReview.decide(reviewer, privacy)).rejects.toMatchObject({ code: "STAGING_REVIEW_CONFLICT" });
+});
+
 test("staging verification reads only current decisions for the assigned case and active reviewer", async () => {
   const { db, service, reviewer, listing, config, makeListing } = await scenario();
   const at = new Date(new Date(config.expiresAt).getTime() - 600_000);

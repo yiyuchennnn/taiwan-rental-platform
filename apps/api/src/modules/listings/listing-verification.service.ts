@@ -62,20 +62,26 @@ export class ListingVerificationError extends Error {
 }
 
 const KINDS = ["EMAIL", "PUBLISHER", "PHONE", "LINE", "ADDRESS"] as const;
+export const publicationReviewKinds = ["PUBLICATION_PRIVACY", "PUBLICATION_DUPLICATE_UNIT", "PUBLICATION_IMAGE_RIGHTS"] as const;
+export function isPublicationReviewKind(kind: string): kind is typeof publicationReviewKinds[number] {
+  return publicationReviewKinds.some(candidate => candidate === kind);
+}
+
 const instant = (value: Date) => value instanceof Date && Number.isFinite(value.getTime());
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-function bind(row: Listing, kind: ListingVerificationKind, scopeId: string, value: unknown): Binding {
+function bind(row: Listing, kind: ListingVerificationKind, scopeId: string, value: unknown,
+  boundRevision = kind === "ADDRESS" ? row.revision : null): Binding {
   return {
     ownerId: row.publisherId,
     scopeId,
     kind,
     subjectDigest: hash(["listing-verification-v1", row.publisherId, scopeId, kind, value]),
-    boundRevision: kind === "ADDRESS" ? row.revision : null,
+    boundRevision,
   };
 }
 
-export async function readListingVerificationBindings(tx: Prisma.TransactionClient, row: Listing) {
+export async function readListingVerificationBindings(tx: Prisma.TransactionClient, row: Listing, publicationReview = false) {
   const result = new Map<ListingVerificationKind, Binding>();
   const owner = await tx.user.findUnique({ where: { id: row.publisherId }, select: { email: true, isActive: true } });
   if (!owner?.isActive || row.status === "DELETED") return result;
@@ -96,13 +102,30 @@ export async function readListingVerificationBindings(tx: Prisma.TransactionClie
   }
 
   const { address, addressSource } = await readDraftAddress(tx, row);
+  // Publishing advances the revision once while retaining the approved draft content.
+  const contentRevision = row.status === "PUBLISHED" ? row.revision - 1 : row.revision;
+  const publicationMedia = publicationReview && contentRevision > 0 ? await tx.listingMedia.findMany({
+    where: { listingId: row.id },
+    orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+    select: { id: true, assetId: true, sortOrder: true, isCover: true },
+  }) : undefined;
   if (address?.cityCode && address.districtCode && address.addressLine && row.rentalType) {
     const { cityCode, districtCode, addressLine, buildingNumber, roomNumber, roomIdentifierSource, addressKind } = address;
-    result.set("ADDRESS", bind(row, "ADDRESS", row.id, [
+    const unit = [
       addressSource, row.propertyId, cityCode, districtCode, addressLine, buildingNumber, roomNumber,
       roomIdentifierSource, addressKind, row.rentalType, row.floorMode, row.floors, row.floorFrom, row.floorTo,
       row.totalFloors, row.isWholeBuilding, row.authorizationDescription,
-    ]));
+    ];
+    result.set("ADDRESS", bind(row, "ADDRESS", row.id, unit));
+    if (publicationMedia) {
+      result.set("PUBLICATION_DUPLICATE_UNIT", bind(row, "PUBLICATION_DUPLICATE_UNIT", row.id, unit, contentRevision));
+      result.set("PUBLICATION_PRIVACY", bind(row, "PUBLICATION_PRIVACY", row.id, [
+        unit, address.communityName, row.exactAddressConsentAt, row.title, row.description, publicationMedia,
+      ], contentRevision));
+    }
+  }
+  if (publicationMedia?.length && publicationMedia.every(media => media.assetId !== null)) {
+    result.set("PUBLICATION_IMAGE_RIGHTS", bind(row, "PUBLICATION_IMAGE_RIGHTS", row.id, publicationMedia, contentRevision));
   }
   return result;
 }
@@ -179,7 +202,7 @@ export function createListingVerificationService(
   clock: () => Date = () => new Date(),
 ) {
   async function subject(tx: Prisma.TransactionClient, row: Listing, kind: ListingVerificationKind): Promise<Subject | null> {
-    const binding = (await readListingVerificationBindings(tx, row)).get(kind);
+    const binding = (await readListingVerificationBindings(tx, row, isPublicationReviewKind(kind))).get(kind);
     return binding ? { ...binding, listingId: row.id, revision: row.revision } : null;
   }
 

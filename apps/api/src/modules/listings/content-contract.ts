@@ -337,7 +337,7 @@ export function contentOpenApi() {
               .object({
                 draftCommands: z.literal(true),
                 imageUpload: z.boolean(),
-                publication: z.literal(false),
+                publication: z.boolean().describe("Whether an eligible protected staging publication review is configured. Individual listings still require current evidence."),
               })
               .strict(),
           })

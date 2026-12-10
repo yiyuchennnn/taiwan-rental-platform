@@ -13726,7 +13726,7 @@
                   },
                   "publication": {
                     "type": "boolean",
-                    "const": false
+                    "description": "Whether an eligible protected staging publication review is configured. Individual listings still require current evidence."
                   }
                 },
                 "required": [

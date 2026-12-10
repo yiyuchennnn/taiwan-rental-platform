@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { PublicationEvidenceReader } from "./modules/listings/content-command.service.js";
+import { createPublicationEvidenceReader, type PublicationEvidenceReader, type PublicationSafetyReader } from "./modules/listings/publication-evidence.js";
+import { createStagingPublicationSafetyReader, createStagingReviewVerificationReader } from "./modules/listings/staging-review.service.js";
 import { createPublicListingRouter } from "./modules/listings/public-listing.routes.js";
 import { createPublicSearchRouter } from "./modules/listings/public-search.routes.js";
 import { createContentCommandRouter } from "./modules/listings/content-command.routes.js";
@@ -20,14 +21,34 @@ import { requireStagingAccess } from "./web/staging-access.js";
 import type { PublicMapSourceSelection } from "./modules/listings/public-map.schema.js";
 
 /** One composition shared by runtime and integration tests; no database singleton here. */
-export function createApp(db: PrismaClient, media?: MediaDependencies, publicationEvidence?: PublicationEvidenceReader,
+export function createApp(db: PrismaClient, media?: MediaDependencies, evidence?: PublicationEvidenceReader,
   options: {
     searchCursorSecret?: Buffer;
     account?: AccountOptions;
     web?: WebOptions;
+    stagingPublicationSafety?: PublicationSafetyReader;
     publicMapSource?: PublicMapSourceSelection;
     articleRelease?: ArticleReleaseSource;
   } = {}) {
+  const web = options.web;
+  const reviewCase = web?.stagingReview;
+  if (reviewCase?.publicationReview && (evidence || options.stagingPublicationSafety)) {
+    throw new Error("Staging publication review requires a single evidence source");
+  }
+  const caseSafety = reviewCase?.publicationReview && media?.readEffectiveLimit
+    ? createStagingPublicationSafetyReader(reviewCase, media) : undefined;
+  const stagingSafety = caseSafety ?? options.stagingPublicationSafety;
+  let publicationEvidence = evidence;
+  if (stagingSafety) {
+    if (web?.staging !== true || !web.stagingAccessPassword || !reviewCase) {
+      throw new Error("Staging publication requires a review case with private staging access");
+    }
+    if (evidence) throw new Error("Staging publication requires a single evidence source");
+    publicationEvidence = createPublicationEvidenceReader(
+      createStagingReviewVerificationReader(reviewCase),
+      stagingSafety,
+    );
+  }
   const app = express();
   app.use(helmet());
   app.use((_req,res,next) => { res.setHeader("X-Request-Id",randomUUID()); next(); });
@@ -54,12 +75,16 @@ export function createApp(db: PrismaClient, media?: MediaDependencies, publicati
       await db.articleDraft.findFirst({ select: { id: true, publicId: true, archiveReason: true } });
       await db.articlePublication.findFirst({ select: { articleId: true, accountRevision: true } });
       await db.accountLifecycleEvent.findFirst({ select: { affectedArticleIds: true } });
+      if (reviewCase?.publicationReview) {
+        await db.listingVerificationDecision.findFirst({ where: { kind: "PUBLICATION_PRIVACY" }, select: { id: true } });
+      }
       if (options.publicMapSource) await db.publicMapRelease.findFirst({ select: { authority: true, revision: true } });
       if (media?.authorizeCapacity) {
         await db.mediaUpload.findFirst({ select: { formalBytes: true } });
         await db.mediaReplacement.findFirst({ select: { uploadId: true } });
       }
-      res.json({data:{database:"READY",schema:"READY",capabilities:{draftCommands:true,imageUpload:Boolean(media?.authorizeCapacity),publication:false}}});
+      const publication = Boolean(caseSafety && reviewCase && Date.parse(reviewCase.expiresAt) > Date.now());
+      res.json({data:{database:"READY",schema:"READY",capabilities:{draftCommands:true,imageUpload:Boolean(media?.authorizeCapacity),publication}}});
     } catch { res.status(503).json({error:{code:"DEPENDENCIES_UNAVAILABLE",message:"必要資料庫或資料結構尚未就緒"}}); }
   });
   app.use("/api/v1/listings", createPublicSearchRouter(db, publicationEvidence, options.searchCursorSecret, options.publicMapSource));

@@ -4,10 +4,13 @@ import { type Listing, type ListingVerificationKind, type Prisma, type PrismaCli
 import { z } from "zod";
 import { createAccountRecoveryLimiter } from "../accounts/recovery-limiter.js";
 import type { AuthenticatedSession } from "../auth/require-auth.js";
+import type { MediaDependencies } from "../media/draft-media.service.js";
 import {
   createListingVerificationEvidenceReader, createListingVerificationService, ListingVerificationError,
-  readListingVerificationBindings, type ListingVerificationReader,
+  publicationReviewKinds, readListingVerificationBindings, type ListingVerificationReader,
 } from "./listing-verification.service.js";
+import type { PublicationSafetyReader } from "./publication-evidence.js";
+import { readStagingPublicationStorage } from "./staging-publication-storage.js";
 
 const opaqueReference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/);
 const caseSchema = z.object({
@@ -16,8 +19,9 @@ const caseSchema = z.object({
   reviewerUserId: z.uuid(),
   policyReference: opaqueReference,
   expiresAt: z.iso.datetime({ precision: 3 }),
+  publicationReview: z.literal(true).optional(),
 }).strict();
-const kinds = ["EMAIL", "PUBLISHER", "PHONE", "LINE", "ADDRESS"] as const;
+const kinds = ["EMAIL", "PUBLISHER", "PHONE", "LINE", "ADDRESS", ...publicationReviewKinds] as const;
 const decisionSchema = z.object({
   expectedRevision: z.number().int().min(1).max(2147483646),
   kind: z.enum(kinds),
@@ -54,8 +58,47 @@ const inactive = () => new StagingReviewError(409, "STAGING_REVIEW_INVALID_STATE
 const invalidPassword = () => new StagingReviewError(403, "STAGING_REVIEW_PASSWORD_INVALID", "無法確認目前登入帳號的密碼");
 
 function caseAuthority(config: StagingReviewConfig) {
-  return "staging-review-v1:" + createHash("sha256")
-    .update(JSON.stringify([config.listingId, config.caseReference, config.policyReference, config.expiresAt])).digest("hex");
+  const scope = [config.listingId, config.caseReference, config.policyReference, config.expiresAt];
+  if (config.publicationReview) scope.push("publication-review");
+  return "staging-review-v1:" + createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+}
+
+const reviewerSource = (config: StagingReviewConfig) => ({
+  sourceType: "REVIEWER" as const, sourceAuthority: caseAuthority(config), sourceActorReference: config.reviewerUserId,
+});
+
+const findApproval = (tx: Prisma.TransactionClient, where: Prisma.ListingVerificationDecisionWhereInput, at: Date) =>
+  tx.listingVerificationDecision.findFirst({
+    where: { ...where, revokesId: null, decidedAt: { lte: at }, recordedAt: { lte: at } },
+    orderBy: [{ decidedAt: "desc" }, { sequence: "desc" }],
+    include: { revocations: { where: { decidedAt: { lte: at }, recordedAt: { lte: at } }, select: { id: true }, take: 1 } },
+  });
+
+/** Manual decisions and current technical facts must both apply to the same protected case. */
+export function createStagingPublicationSafetyReader(configuration: StagingReviewConfig, media: MediaDependencies): PublicationSafetyReader {
+  const config = caseSchema.parse(configuration);
+  const deadline = new Date(config.expiresAt);
+  const source = reviewerSource(config);
+  return async (tx, row, at) => {
+    if (!config.publicationReview || row.id !== config.listingId || row.publisherId === config.reviewerUserId || at >= deadline) return null;
+    const bindings = await readListingVerificationBindings(tx, row, true);
+    const decisions: string[] = [];
+    for (const kind of publicationReviewKinds) {
+      const binding = bindings.get(kind);
+      if (!binding) return null;
+      const approval = await findApproval(tx, { ...binding, ...source }, at);
+      if (!approval || approval.revocations.length || approval.expiresAt?.getTime() !== deadline.getTime() ||
+        !approval.sourceDecisionReference.startsWith("APPROVE:")) return null;
+      decisions.push(approval.id);
+    }
+    const storage = await readStagingPublicationStorage(tx, row, at, media);
+    if (!storage) return null;
+    return {
+      sourceReference: createHash("sha256").update(JSON.stringify([decisions, storage.sourceReference])).digest("hex"),
+      validUntil: deadline,
+      checks: { privacy: true, duplicateUnit: true, imageRightsAndAssets: true, capacityAccounting: true, accountAndEntitlementLifecycle: true },
+    };
+  };
 }
 
 /** Reads the verification portion of evidence for one staging case. The independent publication safety reader is still required. */
@@ -78,7 +121,8 @@ export function createStagingReviewVerificationReader(configuration: StagingRevi
 export function createStagingReviewService(db: PrismaClient, configuration: StagingReviewConfig, clock = () => new Date()) {
   const config = Object.freeze(caseSchema.parse(configuration));
   const deadline = new Date(config.expiresAt);
-  const authority = caseAuthority(config);
+  const sourceFilter = reviewerSource(config);
+  const authority = sourceFilter.sourceAuthority;
   const reviewer = config.reviewerUserId;
   const attempts = createAccountRecoveryLimiter({ maxAttempts: 12, windowMs: 60_000, maxKeys: 2, previewTtlMs: 60_000 }, clock);
 
@@ -104,15 +148,11 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
   const bindingWhere = (row: Listing, binding: Binding) => ({
     ...binding,
     ...(binding.kind === "ADDRESS" && row.status === "PUBLISHED" ? { boundRevision: row.revision - 1 } : {}),
-    sourceType: "REVIEWER" as const, sourceAuthority: authority, sourceActorReference: reviewer,
+    ...sourceFilter,
   });
 
   const latestApproval = (tx: Prisma.TransactionClient, row: Listing, binding: Binding, at: Date) =>
-    tx.listingVerificationDecision.findFirst({
-      where: { ...bindingWhere(row, binding), revokesId: null, decidedAt: { lte: at }, recordedAt: { lte: at } },
-      orderBy: [{ decidedAt: "desc" }, { sequence: "desc" }],
-      include: { revocations: { where: { decidedAt: { lte: at }, recordedAt: { lte: at } }, select: { id: true }, take: 1 } },
-    });
+    findApproval(tx, bindingWhere(row, binding), at);
 
   type Approval = Awaited<ReturnType<typeof latestApproval>>;
   function status(approval: Approval, at: Date): ReviewState {
@@ -126,7 +166,7 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
     return db.$transaction(async tx => {
       await reviewerSession(tx, auth);
       const row = await listing(tx);
-      const at = clock(), bindings = await readListingVerificationBindings(tx, row);
+      const at = clock(), bindings = await readListingVerificationBindings(tx, row, config.publicationReview);
       const check = async (kind: ListingVerificationKind): Promise<ReviewState> => {
         const binding = bindings.get(kind);
         return binding ? status(await latestApproval(tx, row, binding, at), at) : "MISSING_INPUT";
@@ -137,6 +177,10 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
         listingState: row.status,
         review: { email: await check("EMAIL"), publisher: await check("PUBLISHER"), phone: await check("PHONE"),
           line: await check("LINE"), address: await check("ADDRESS") },
+        ...(config.publicationReview ? { publicationReview: {
+          privacy: await check("PUBLICATION_PRIVACY"), duplicateUnit: await check("PUBLICATION_DUPLICATE_UNIT"),
+          imageRights: await check("PUBLICATION_IMAGE_RIGHTS"),
+        } } : {}),
         expiresAt: config.expiresAt,
       };
     }, { isolationLevel: "RepeatableRead" });
@@ -170,7 +214,7 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
       const at = clock();
       ensureOpen(at);
       if (row.revision !== value.expectedRevision) throw conflict();
-      const binding = (await readListingVerificationBindings(tx, row)).get(value.kind);
+      const binding = (await readListingVerificationBindings(tx, row, config.publicationReview)).get(value.kind);
       if (!binding) throw inactive();
       const target = hasApproval ? null : await latestApproval(tx, row, binding, at);
       if (!hasApproval && !target) throw inactive();
@@ -200,7 +244,7 @@ export function createStagingReviewService(db: PrismaClient, configuration: Stag
       const at = clock();
       ensureOpen(at);
       if (row.publisherId !== ownerId || ownerId !== subject.ownerId || row.revision !== value.expectedRevision) throw conflict();
-      const binding = (await readListingVerificationBindings(tx, row)).get(value.kind);
+      const binding = (await readListingVerificationBindings(tx, row, config.publicationReview)).get(value.kind);
       if (!binding || binding.subjectDigest !== subject.binding.subjectDigest || binding.scopeId !== subject.binding.scopeId) throw conflict();
       const prior = await tx.listingVerificationDecision.findUnique({ where: {
         sourceType_sourceAuthority_sourceDecisionReference_kind: {

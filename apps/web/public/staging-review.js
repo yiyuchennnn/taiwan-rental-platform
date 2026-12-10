@@ -6,6 +6,21 @@ const fields = [
   ["LINE", "LINE 控制權"],
 ];
 
+const publicationFields = new Map([
+  ["PUBLICATION_PRIVACY", {
+    key: "privacy", label: "公開地址與隱私",
+    guidance: "核對預計公開的地址範圍、房源文字與照片，確認符合已取得的公開同意。",
+  }],
+  ["PUBLICATION_DUPLICATE_UNIT", {
+    key: "duplicateUnit", label: "重複出租單位",
+    guidance: "比對實際出租單位與既有刊登。相同門牌的分租房間，需核對是否為同一個出租單位。",
+  }],
+  ["PUBLICATION_IMAGE_RIGHTS", {
+    key: "imageRights", label: "照片使用權",
+    guidance: "核對此版本預計公開的每張照片及其使用權，包含封面。",
+  }],
+]);
+
 const stateLabels = new Map([
   ["MISSING_INPUT", "缺少可核對的資料"],
   ["PENDING", "待查核"],
@@ -64,13 +79,21 @@ function displayCase(panel, current, onDecision) {
     ? "本次查核期限已結束。請由預備站管理人員檢查案件設定。"
     : "查核期限待確認。請由預備站管理人員檢查案件設定。";
 
-  const review = panel.querySelector("[data-review-fields]");
   const readyForReview = ["DRAFT", "ARCHIVED"].includes(current.listingState);
-  review.replaceChildren(...fields.map(([kind, label]) => {
-    const state = current.review?.[kind.toLowerCase()];
+  const renderField = (kind, label, state) => {
     const action = state === "VERIFIED" ? "REVOKE" : readyForReview && ["PENDING", "EXPIRED", "REVOKED"].includes(state) ? "APPROVE" : null;
     return reviewField(kind, label, state, open ? action : null, onDecision);
-  }));
+  };
+  panel.querySelector("[data-review-fields]").replaceChildren(...fields.map(([kind, label]) =>
+    renderField(kind, label, current.review?.[kind.toLowerCase()])));
+
+  const publication = panel.querySelector("[data-review-publication]");
+  const publicationReview = current.publicationReview ?? {};
+  const publicationRows = [...publicationFields]
+    .filter(([, { key }]) => Object.hasOwn(publicationReview, key))
+    .map(([kind, { key, label }]) => renderField(kind, label, publicationReview[key]));
+  publication.querySelector("[data-review-publication-fields]").replaceChildren(...publicationRows);
+  publication.hidden = publicationRows.length === 0;
   panel.hidden = false;
 }
 
@@ -85,10 +108,18 @@ export async function mountStagingReview({ root, api, session }) {
       </div>
       <p class="sreview-closed" data-review-closed hidden></p>
       <dl class="sreview-fields" data-review-fields></dl>
+      <section aria-labelledby="staging-review-publication" data-review-publication hidden>
+        <div class="sreview-publication-heading">
+          <h3 id="staging-review-publication">發布前查核</h3>
+          <p>此處留存查核結果與內部紀錄代碼。原始證明留在公司受控的位置。</p>
+        </div>
+        <dl class="sreview-fields" data-review-publication-fields></dl>
+      </section>
     </section>
     <form class="sreview-decision" aria-labelledby="staging-review-decision" data-review-decision hidden>
       <h2 id="staging-review-decision"></h2>
       <p data-review-decision-context></p>
+      <p data-review-decision-guidance hidden></p>
       <label for="staging-review-evidence">內部紀錄代碼</label>
       <input id="staging-review-evidence" name="reference" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._:\\-]{0,79}" autocomplete="off" aria-describedby="staging-review-reference-hint">
       <p class="sreview-hint" id="staging-review-reference-hint">請填公司留存的紀錄編號。證件、門牌及電話留在原本的受控位置。</p>
@@ -133,6 +164,9 @@ export async function mountStagingReview({ root, api, session }) {
     const approving = selected.action === "APPROVE";
     form.querySelector("h2").textContent = approving ? `記錄通過 · ${selected.name}` : `撤銷結果 · ${selected.name}`;
     form.querySelector("[data-review-decision-context]").textContent = `房源版本 ${listingRevision}`;
+    const guidance = form.querySelector("[data-review-decision-guidance]");
+    guidance.textContent = approving ? publicationFields.get(selected.kind)?.guidance ?? "" : "";
+    guidance.hidden = !guidance.textContent;
     form.querySelector("[data-review-confirm]").textContent = approving
       ? "我已核對此版本的實際資料與證明，並確認自己有權審查此項。"
       : "我確認要撤銷此項查核結果，並已記錄撤銷理由。";

@@ -589,6 +589,9 @@ enum ListingVerificationKind {
   PHONE
   LINE
   ADDRESS
+  PUBLICATION_PRIVACY
+  PUBLICATION_DUPLICATE_UNIT
+  PUBLICATION_IMAGE_RIGHTS
 }
 
 enum ListingVerificationAuthorityType {

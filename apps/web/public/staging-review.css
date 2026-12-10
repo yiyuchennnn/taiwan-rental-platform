@@ -40,6 +40,12 @@
 }
 .sreview-case-header p { margin: .35rem 0 0; color: var(--muted); font-size: .9rem; }
 .sreview-closed { margin: 0; padding: 0 clamp(1rem, 2.75vw, 1.5rem) 1rem; color: var(--muted); }
+.sreview-publication-heading {
+  border-top: 1px solid var(--line);
+  padding: 1rem clamp(1rem, 2.75vw, 1.5rem);
+}
+.sreview-publication-heading h3 { margin: 0; font-size: 1.1rem; }
+.sreview-publication-heading p { margin: .35rem 0 0; color: var(--muted); font-size: .9rem; }
 .sreview-fields { margin: 0; }
 .sreview-fields > div {
   display: flex;

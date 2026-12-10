@@ -9,7 +9,6 @@ import {
   type ListingVerificationSourcePolicy,
 } from "../../src/modules/listings/listing-verification.service.js";
 import { createPublicationEvidenceReader, type PublicationSafetyReader } from "../../src/modules/listings/publication-evidence.js";
-import { createStagingReviewVerificationReader } from "../../src/modules/listings/staging-review.service.js";
 import type { MediaDependencies, RecoverableImageStore } from "../../src/modules/media/draft-media.service.js";
 import { createListingImageCapacityAuthorizer, readListingImageStorageUsage, type ReadEffectiveLimit } from "../../src/modules/media/listing-image-capacity.js";
 import type { ImageVariantName } from "../../src/modules/media/private-image-store.js";
@@ -135,10 +134,12 @@ export async function createStagingPublicationFixture() {
     await db.district.create({ data: { code: address.districtCode, cityCode: address.cityCode, name: "隔離區" } });
     const searchCursorSecret = randomBytes(32);
     const createApplication = (options: NonNullable<Parameters<typeof createApp>[3]> = {}) => {
-      const verification = options.web?.stagingReview
-        ? createStagingReviewVerificationReader(options.web.stagingReview)
-        : createListingVerificationEvidenceReader(authorizeSource);
-      return createApp(db, media, createPublicationEvidenceReader(verification, readSafety), { ...options, searchCursorSecret });
+      const appOptions = { ...options, searchCursorSecret };
+      if (options.web?.stagingReview) {
+        return createApp(db, media, undefined, appOptions);
+      }
+      const verification = createListingVerificationEvidenceReader(authorizeSource);
+      return createApp(db, media, createPublicationEvidenceReader(verification, readSafety), appOptions);
     };
     const app = createApplication();
     const draft = {

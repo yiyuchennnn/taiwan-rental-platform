@@ -23,6 +23,7 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const stagingAccessPassword = randomBytes(24).toString("base64url");
   const httpCredentials = { username: "xinan-staging", password: stagingAccessPassword, origin };
+  const stagingHeaders = { "X-Staging-Access": stagingAccessPassword };
   const web = { origin, staging: true, stagingAccessPassword };
   app = fixture.createApplication({ web, publicMapSource: mapSource });
   assert.equal((await fetch(`${origin}/`)).status, 401);
@@ -126,10 +127,11 @@ try {
   await publisher.waitForFunction(selector => document.querySelectorAll(selector).length === 2, action("cover"));
   await publisher.locator(`.pui-steps ${action("step")}[data-step="4"]`).click();
   const preview = async () => {
-    await Promise.all([
+    const [response] = await Promise.all([
       publisher.waitForResponse(response => response.url().endsWith("/preview") && response.status() === 200),
       publisher.locator(action("preview")).click(),
     ]);
+    return (await response.json()).data.preview;
   };
   await preview();
   await publisher.getByText(/發布查核目前無法確認/).waitFor();
@@ -155,10 +157,14 @@ try {
   const stagingReview = {
     listingId: listing.id, reviewerUserId: reviewerUser.id, caseReference: "isolated-listing-case",
     policyReference: "isolated-review-policy", expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    publicationReview: true,
   };
   app = fixture.createApplication({ web: { ...web, stagingReview }, publicMapSource: mapSource });
+  const readiness = await fetch(`${origin}/api/v1/readiness`, { headers: stagingHeaders });
+  assert.equal(readiness.status, 200);
+  assert.equal((await readiness.json()).data.capabilities.publication, true);
   const ownerReview = await publisher.request.get(`${origin}/api/v1/staging/review`, {
-    headers: { "X-Staging-Access": stagingAccessPassword },
+    headers: stagingHeaders,
   });
   assert.equal(ownerReview.status(), 404);
   const ownerWorkspace = await publisherContext.newPage();
@@ -175,6 +181,7 @@ try {
   assert.equal(await reviewLink.getAttribute("href"), "/staging/review");
   await reviewLink.click();
   await reviewer.getByRole("heading", { name: `案件 ${stagingReview.caseReference}`, exact: true }).waitFor();
+  await reviewer.getByRole("heading", { name: "發布前查核", exact: true }).waitFor();
   assert.ok(!(await reviewer.content()).includes(fixture.draft.address.addressLine));
   assert.ok(!(await reviewer.content()).includes(fixture.draft.contactPhone));
 
@@ -185,18 +192,45 @@ try {
     await form.locator('[name="password"]').fill(reviewerPassword);
     await form.locator('[name="confirmed"]').check();
     await form.locator("[data-review-submit]").click();
-    const row = reviewer.locator("[data-review-fields] > div").filter({ hasText: label });
+    const row = reviewer.locator(".sreview-fields > div").filter({ has: reviewer.getByText(label, { exact: true }) });
     await row.getByText(expectedBadge, { exact: true }).waitFor();
   }
 
-  for (const [label, reference] of [["Email 控制權", "email"], ["刊登身分及授權", "publisher"], ["地址及出租單位", "address"]]) {
+  for (const [label, reference] of [
+    ["Email 控制權", "email"], ["刊登身分及授權", "publisher"], ["地址及出租單位", "address"],
+    ["電話控制權", "phone"], ["LINE 控制權", "line"],
+  ]) {
     await recordReview("記錄通過", label, `isolated-${reference}`, "查核通過");
   }
-  await preview();
+  const withoutPublicationReview = await preview();
+  assert.equal(withoutPublicationReview.validation.confirmedRulesPassed, true);
+  assert.equal(withoutPublicationReview.publicationEvidenceStatus, "UNAVAILABLE");
   await publisher.getByText(/發布查核目前無法確認/).waitFor();
   assert.equal(await publisher.locator(action("publish")).isDisabled(), true);
-  await recordReview("記錄通過", "電話控制權", "isolated-phone", "查核通過");
-  await preview();
+  assert.equal(await fixture.db.listingPublication.count({ where: { listingId: listing.id } }), 0);
+
+  await recordReview("撤銷結果", "LINE 控制權", "isolated-line-revoked", "已撤銷");
+  for (const [label, reference] of [
+    ["公開地址與隱私", "publication-privacy"],
+    ["重複出租單位", "publication-duplicate-unit"],
+    ["照片使用權", "publication-image-rights"],
+  ]) {
+    await recordReview("記錄通過", label, `isolated-${reference}`, "查核通過");
+  }
+
+  const upload = await fixture.db.mediaUpload.findFirstOrThrow({
+    where: { listingId: listing.id, state: "ATTACHED" },
+    select: { id: true, namespace: true },
+  });
+  await fixture.db.mediaUpload.update({ where: { id: upload.id }, data: { namespace: `unrelated-${upload.namespace}` } });
+  try {
+    assert.equal((await preview()).publicationEvidenceStatus, "UNAVAILABLE");
+    assert.equal(await fixture.db.listingPublication.count({ where: { listingId: listing.id } }), 0);
+  } finally {
+    await fixture.db.mediaUpload.update({ where: { id: upload.id }, data: { namespace: upload.namespace } });
+  }
+
+  assert.equal((await preview()).publicationEvidenceStatus, "AVAILABLE");
   await publisher.locator("[data-pub-confirm]").check();
   await publisher.locator(action("publish")).click();
   await publisher.getByText("後端已確認發布成功。", { exact: true }).waitFor();
@@ -246,7 +280,7 @@ try {
   assert.equal(new URL(renter.url()).searchParams.get('bbox'), initialBounds);
   assert.equal(new URL(renter.url()).searchParams.get('rentMax'), '20001');
   await renter.getByRole('link', { name: /回到地圖找房/ }).click();
-  await marker.waitFor();
+  await marker.and(renter.locator('[aria-current="location"]')).waitFor();
   assert.equal(new URL(renter.url()).hash, areaHash);
   assert.equal(await marker.getAttribute('aria-current'), 'location');
   await viewport.scrollIntoViewIfNeeded();
@@ -303,6 +337,8 @@ try {
   await renter.getByTestId("listing-detail").waitFor();
   assert.match(await renter.getByRole('link', { name: /回到找房/ }).getAttribute('href'), /rentMax=20001/);
   await renter.waitForFunction(() => document.querySelector('.r-photo-main img')?.naturalWidth > 0);
+  const publicImagePath = await renter.locator('.r-photo-main img').getAttribute('src');
+  assert.ok(publicImagePath);
   await renter.getByRole('button', { name: '開啟第1張房源照片' }).click();
   await renter.getByTestId('photo-dialog').waitFor();
   await renter.waitForFunction(() => document.querySelector('[data-photo-large]')?.naturalWidth > 0);
@@ -322,15 +358,27 @@ try {
   }
   await reviewer.locator("[data-review-refresh]").click();
   await reviewer.getByText(/已公開 · 版本/).waitFor();
-  await recordReview("撤銷結果", "電話控制權", "isolated-phone-revoked", "已撤銷");
+  await recordReview("撤銷結果", "照片使用權", "isolated-publication-image-rights-revoked", "已撤銷");
   const guarded = renter.waitForResponse(response => response.url().includes(`/api/v1/listings/${listing.publicId}`) && response.status() === 503);
   await renter.getByTestId("contact-open").click();
   await guarded;
   await renter.getByTestId("contact-dialog").locator("[data-contact-status]").filter({ hasText: /目前|暫時/ }).waitFor();
   assert.ok(await renter.locator("[data-contact-confirm]").isHidden());
   assert.equal((await renter.reload()).status(), 503);
+
+  publisher.once("dialog", dialog => dialog.accept());
+  await publisher.getByRole("button", { name: "下架至封存", exact: true }).click();
+  await publisher.getByText("狀態已更新為已封存。", { exact: true }).waitFor();
+  assert.equal((await renter.reload()).status(), 404);
+  assert.equal((await renter.request.get(new URL(publicImagePath, origin).href, { headers: stagingHeaders })).status(), 404);
+  const archivedSearch = await renter.request.get(`${origin}/api/v1/listings`, {
+    headers: stagingHeaders, params: { cityCode: address.cityCode },
+  });
+  assert.equal(archivedSearch.status(), 200);
+  assert.deepEqual((await archivedSearch.json()).data.items, []);
+
   assert.deepEqual(pageErrors, []);
-  console.log("PASS: isolated publisher draft validation and region selection, scoped reviewer navigation, approval and revocation, versioned publication, mobile renter, map navigation and recovery, fee display and contact recheck");
+  console.log("PASS: isolated publisher draft validation, scoped review, manual and storage publication checks, mobile renter, map and fees, publication review revocation, archive withdrawal");
 } finally {
   await browser?.close();
   if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
