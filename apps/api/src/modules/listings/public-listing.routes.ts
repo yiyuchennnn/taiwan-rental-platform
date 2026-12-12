@@ -1,4 +1,4 @@
-import { readGuardedPublicListing } from "./public-listing.service.js";
+import { readGuardedPublicListing, readPublicListingDetail } from "./public-listing.service.js";
 import { Router, type RequestHandler } from "express";
 import type { PrismaClient } from "@prisma/client";
 import { z, ZodError } from "zod";
@@ -36,8 +36,8 @@ export function createPublicListingRouter(
   router.get(
     "/:publicId",
     endpoint(async (req, res) => {
-      const projection = await readGuardedPublicListing(db, z.uuid().parse(req.params.publicId), evidence);
-      res.json({ data: { listing: projection.snapshot } });
+      const listing = await readPublicListingDetail(db, z.uuid().parse(req.params.publicId), evidence);
+      res.json({ data: { listing } });
     }),
   );
   router.get(

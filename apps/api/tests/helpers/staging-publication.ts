@@ -62,8 +62,9 @@ function testStore() {
 }
 
 /** The fixture always owns its disposable Unix-socket DB and memory store. No source or override is accepted from HTTP. */
-export async function createStagingPublicationFixture() {
-  const images = await Promise.all(["#a9b5af", "#c4bcb1", "#839aa1"].map(background =>
+export async function createStagingPublicationFixture({ photoCount = 3 } = {}) {
+  const colors = ["#a9b5af", "#c4bcb1", "#839aa1", "#e3c1a4", "#bfd0de", "#db9996", "#91b99c"];
+  const images = await Promise.all(colors.slice(0, photoCount).map(background =>
     sharp({ create: { width: 30, height: 24, channels: 3, background } }).png().toBuffer()));
   const imageDigests = new Set(images.map(hash));
   const fixture = await isolatedDatabase();
@@ -150,7 +151,7 @@ export async function createStagingPublicationFixture() {
       dryingStatus: "NONE", garbageStatus: "SELF", subsidyPolicy: "UNKNOWN", minimumLeaseMonths: 1,
       occupancyMode: "NEGOTIABLE", publisherType: "LANDLORD", contactName, contactPhone: phone, contactLine: line,
       carParkingStatus: "NO", motorcycleParkingStatus: "UNKNOWN",
-      equipmentItems: equipmentCodes.map(code => ({ code, status: "UNKNOWN" })),
+      equipmentItems: equipmentCodes.map(code => ({ code, status: code === "BED" ? "YES" : "UNKNOWN" })),
       utilityCharges: ["WATER", "ELECTRICITY", "GAS", "INTERNET"].map(kind => ({ kind, mode: "INCLUDED" })),
       feeItems: [
         { kind: "MANAGEMENT", label: "管理費", mode: "NONE", required: true },

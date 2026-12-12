@@ -6,6 +6,7 @@ import type { Prisma } from "@prisma/client";
 import { isolatedDatabase } from "./helpers/isolated-database.js";
 import { createPublicSearchRouter } from "../src/modules/listings/public-search.routes.js";
 import { createPublicListingRouter } from "../src/modules/listings/public-listing.routes.js";
+import { publicListingDetailSchema } from "../src/modules/listings/public-listing.schema.js";
 import { publicSearchResponseSchema } from "../src/modules/listings/public-search.schema.js";
 import { publicMapResponseSchema, type PublicMapSourceSelection } from "../src/modules/listings/public-map.schema.js";
 import { summarizeRentalFees } from "../src/modules/listings/fee-summary.js";
@@ -99,6 +100,55 @@ test("public search uses only the guarded snapshot, including rent and mandatory
   expect(response.body.data.items[0].feeSummary.fixedMonthlyTotal).toBe(23000);
   expect(JSON.stringify(response.body)).not.toMatch(/PRIVATE_|addressLine|roomNumber|latitude|longitude|publisherId|listingId/);
   expect(response.body.data).not.toHaveProperty("total");
+});
+test("existing publication snapshots serve structured details from the same revision without exposing private fields", async () => {
+  const { row, snapshot } = await published(1);
+  await fixture.db.listing.update({ where: { id: row.id }, data: {
+    areaPings: "8.50", areaSource: "INTERIOR", bathrooms: 0, totalFloors: 5, floorFrom: 3,
+    minimumLeaseMonths: 6, occupancyMode: "DATE", availableFrom: new Date("2026-12-01"),
+    carParkingStatus: "NO", carParkingType: "FLAT", petConditions: "PRIVATE_PET_CONDITIONS",
+    contactEmail: "PRIVATE_EMAIL@example.test",
+  } });
+  await fixture.db.listingEquipmentItem.createMany({ data: [
+    { listingId: row.id, code: "BED", status: "YES" },
+    { listingId: row.id, code: "AIR_CONDITIONER", status: "UNKNOWN" },
+  ] });
+  await fixture.db.listingUtilityCharge.createMany({ data: [
+    { listingId: row.id, kind: "ELECTRICITY", mode: "METERED", unit: "度", rate: "5.25", description: "PRIVATE_UTILITY_DESCRIPTION" },
+    { listingId: row.id, kind: "WATER", mode: "METERED", unit: "PRIVATE_UTILITY_UNIT", rate: "7" },
+    { listingId: row.id, kind: "INTERNET", mode: "FIXED", amount: 300, frequency: "MONTHLY" },
+    { listingId: row.id, kind: "GAS", mode: "BY_BILL", source: "PRIVATE_BILL_SOURCE" },
+  ] });
+  await fixture.db.listingFeeItem.createMany({ data: [
+    { id: randomUUID(), listingId: row.id, kind: "MANAGEMENT", mode: "FIXED", required: true, label: "PRIVATE_FEE_LABEL", amount: 3000, frequency: "QUARTERLY" },
+  ] });
+
+  const http = request(app());
+  const response = await http.get(`/api/v1/listings/${row.publicId}`).expect(200);
+  expect(JSON.stringify(response.body)).not.toMatch(/PRIVATE_|floorFrom|addressLine|roomNumber|contactEmail/);
+  const { details, ...base } = publicListingDetailSchema.parse(response.body.data.listing);
+  expect(base).toEqual(snapshot);
+  expect(details).toMatchObject({
+    areaPings: 8.5, areaSource: "INTERIOR", bathrooms: 0, totalFloors: 5, minimumLeaseMonths: 6,
+    occupancyMode: "DATE", availableFrom: "2026-12-01", carParkingStatus: "NO",
+    equipmentItems: [{ code: "AIR_CONDITIONER", status: "UNKNOWN" }, { code: "BED", status: "YES" }],
+    utilityCharges: [
+      { kind: "ELECTRICITY", mode: "METERED", unit: "度", rate: 5.25 },
+      { kind: "GAS", mode: "BY_BILL" },
+      { kind: "INTERNET", mode: "FIXED", amount: 300, frequency: "MONTHLY" },
+      { kind: "WATER", mode: "METERED" },
+    ],
+    feeItems: [{ index: 0, kind: "MANAGEMENT", mode: "FIXED", amount: 3000, frequency: "QUARTERLY", required: true }],
+  });
+  expect(details).not.toHaveProperty("carParkingType");
+  expect(details.utilityCharges?.[3]).not.toHaveProperty("rate");
+  const results = await http.get("/api/v1/listings").expect(200);
+  expect(results.body.data.items).toEqual([snapshot]);
+  const stored = await fixture.db.listingPublication.findUniqueOrThrow({ where: { publicId: row.publicId } });
+  expect(stored.snapshot).toEqual(snapshot);
+
+  await fixture.db.listing.update({ where: { id: row.id }, data: { revision: 2 } });
+  await http.get(`/api/v1/listings/${row.publicId}`).expect(404);
 });
 test.each(["PRIVATE_WORK_TITLE", "PRIVATE_WORK_DESCRIPTION", "PRIVATE_DOOR", "PRIVATE_ROOM", "%; DROP TABLE", "%"]) (
   "keyword does not search private data or execute wildcard/query text: %s", async q => {

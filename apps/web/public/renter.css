@@ -196,3 +196,32 @@
   .r-map-window { min-height: 220px; }
   .r-map-actions > button { width: 100%; }
 }
+
+.renter .r-detail-fact-group {
+  margin-top: 24px;
+  padding: 16px clamp(14px, 2vw, 22px);
+  border: 1px solid var(--r-line);
+  border-radius: 12px;
+  background: #fff;
+}
+.renter .r-detail-fact-group h3 {
+  margin: 0 0 12px;
+  font-size: 18px;
+}
+.renter .r-detail-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 12px 24px;
+  margin: 0;
+}
+.renter .r-detail-facts dt {
+  margin-bottom: 4px;
+  color: var(--r-muted);
+  font-size: 13px;
+}
+.renter .r-detail-facts dd {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}

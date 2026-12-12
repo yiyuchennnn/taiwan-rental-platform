@@ -9,7 +9,7 @@ import { createPublicSearchService } from "../modules/listings/public-search.ser
 import { createPublicMapService } from "../modules/listings/public-map.service.js";
 import type { PublicMapSourceSelection } from "../modules/listings/public-map.schema.js";
 import { ArticleDraftError, createPublicArticleService, type ArticleReleaseSource } from "../modules/articles/article-publication.service.js";
-import { readGuardedPublicListing } from "../modules/listings/public-listing.service.js";
+import { readPublicListingDetail } from "../modules/listings/public-listing.service.js";
 import { DraftError } from "../modules/listings/draft.service.js";
 import { createWebSession } from "./web-session.js";
 import { createStagingReviewRouter } from "./staging-review.routes.js";
@@ -125,7 +125,7 @@ export function attachWeb(
       if (route === "detail") {
         const id = z.uuid().safeParse(req.params.publicId);
         if (!id.success) throw new DraftError(404, "NOT_FOUND", "目前未提供此房源");
-        input.listing = (await readGuardedPublicListing(db, id.data, evidence)).snapshot;
+        input.listing = await readPublicListingDetail(db, id.data, evidence);
       }
     } catch (error) {
       const failure = error instanceof DraftError ? { status: error.status, code: error.code, message: error.message }

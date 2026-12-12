@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { feeSummary, publicListingSchema } from "./public-listing.schema.js";
+import { feeSummary, publicListingDetailSchema } from "./public-listing.schema.js";
 export { publicListingSchema } from "./public-listing.schema.js";
 import { draftPatchSchema, draftWritePatchSchema } from "./draft.schema.js";
 import { registerSchema, loginSchema } from "../auth/auth.schema.js";
@@ -109,7 +109,7 @@ export function contentOpenApi() {
     PublicArticleListResponse: raw(z.object({ data: publicArticleListSchema }).strict()),
     PublicListingResponse: raw(
       z
-        .object({ data: z.object({ listing: publicListingSchema }).strict() })
+        .object({ data: z.object({ listing: publicListingDetailSchema }).strict() })
         .strict(),
     ),
     PreviewResponse: raw(

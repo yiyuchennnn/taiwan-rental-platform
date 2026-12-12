@@ -70,7 +70,8 @@ import { mountMapWindow } from './map-window.js';
     dialog.addEventListener('close', () => { lastDialogTrigger?.focus(); });
     dialog.addEventListener('click', event => { if (event.target === dialog) { const r = dialog.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close(); } });
   });
-  const photos = [...root.querySelectorAll('[data-photo-src]')].map(button => ({ button, src: button.dataset.photoSrc, label: button.dataset.photoLabel }));
+  const photoButtons = [...root.querySelectorAll('[data-photo-index]')];
+  const photos = [...root.querySelectorAll('[data-photo-src]')].map(({ dataset }) => ({ src: dataset.photoSrc, label: dataset.photoLabel }));
   const gallery = root.querySelector('#r-photo-dialog');
   let photoIndex = 0;
   function setPhoto(index) {
@@ -86,7 +87,7 @@ import { mountMapWindow } from './map-window.js';
     gallery.querySelector('[data-photo-position]').textContent = `${photoIndex + 1}／${photos.length}`;
     gallery.querySelectorAll('[data-photo-prev],[data-photo-next]').forEach(button => { button.disabled = photos.length < 2; });
   }
-  photos.forEach((photo, index) => photo.button.addEventListener('click', () => { setPhoto(index); showDialog(gallery, photo.button); }));
+  photoButtons.forEach((button, index) => button.addEventListener('click', () => { setPhoto(index); showDialog(gallery, button); }));
   gallery?.querySelector('[data-photo-prev]').addEventListener('click', () => setPhoto(photoIndex - 1));
   gallery?.querySelector('[data-photo-next]').addEventListener('click', () => setPhoto(photoIndex + 1));
   gallery?.addEventListener('keydown', event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setPhoto(photoIndex + (event.key === 'ArrowRight' ? 1 : -1)); } });

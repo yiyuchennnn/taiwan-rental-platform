@@ -1,7 +1,5 @@
-import {
-  publicListingSchema,
-  operationReceiptSchema,
-} from "../src/modules/listings/content-contract.js";
+import { operationReceiptSchema } from "../src/modules/listings/content-contract.js";
+import { publicListingDetailSchema } from "../src/modules/listings/public-listing.schema.js";
 import { createHash, randomUUID } from "node:crypto";
 import { beforeAll, afterAll, expect, test } from "vitest";
 import request from "supertest";
@@ -283,7 +281,7 @@ test("without UI: register, login, draft, real processing, preview, publish, gua
   const publicResult = await request(runtime)
     .get(`/api/v1/listings/${row.publicId}`)
     .expect(200);
-  publicListingSchema.parse(publicResult.body.data.listing);
+  publicListingDetailSchema.parse(publicResult.body.data.listing);
   expect(publicResult.body.data.listing.feeSummary.serviceFee).toEqual({ mode: "NONE", amount: 0 });
   const json = JSON.stringify(publicResult.body);
   for (const value of [

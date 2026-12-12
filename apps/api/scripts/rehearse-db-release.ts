@@ -14,7 +14,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { Client } from "pg";
 import sharp from "sharp";
 import { createApp } from "../src/app-factory.js";
-import { publicListingSchema } from "../src/modules/listings/public-listing.schema.js";
+import { publicListingDetailSchema, publicListingSchema } from "../src/modules/listings/public-listing.schema.js";
 import type { PublicationEvidenceReader } from "../src/modules/listings/publication-evidence.js";
 import { publicSearchResponseSchema } from "../src/modules/listings/public-search.schema.js";
 import type { MediaDependencies } from "../src/modules/media/draft-media.service.js";
@@ -403,7 +403,8 @@ async function verifyDetail(request: RequestWorkload, { snapshot }: Entry) {
   equal(response.status, 200, path);
   equal(response.headers.get("cache-control"), "no-store");
   const raw = await response.json();
-  deepStrictEqual(publicListingSchema.parse(raw.data.listing), snapshot);
+  const { details: _details, ...listingSummary } = publicListingDetailSchema.parse(raw.data.listing);
+  deepStrictEqual(listingSummary, snapshot);
   ok(!JSON.stringify(raw).includes(privateAddress));
 }
 

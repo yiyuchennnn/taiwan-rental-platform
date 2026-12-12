@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { createStagingPublicationFixture } from "./helpers/staging-publication.js";
+import { publicListingDetailSchema } from "../src/modules/listings/public-listing.schema.js";
 
 let fixture: Awaited<ReturnType<typeof createStagingPublicationFixture>>;
 
@@ -51,11 +52,18 @@ test("synthetic owner publishes only after private verification and receives fil
 
   const listing = await fixture.db.listing.findUniqueOrThrow({ where: { id } });
   const publicPath = `/api/v1/listings/${listing.publicId}`;
-  const publicListing = (await http.get(publicPath).expect(200)).body.data.listing;
+  const { details, ...publicListing } = publicListingDetailSchema.parse((await http.get(publicPath).expect(200)).body.data.listing);
   expect(publicListing).toMatchObject({
     cityCode: "STAGE", districtCode: "01", contactPhone: fixture.draft.contactPhone, contactLine: null,
     feeSummary: { rent: 20_001, fixedMonthlyTotal: 20_001, oneTimeFees: [{ amount: 10_001 }] },
   });
+  expect(details).toMatchObject({
+    areaPings: 8.5, areaSource: "INTERIOR", bathrooms: 1, totalFloors: 4, minimumLeaseMonths: 1,
+    equipmentItems: expect.arrayContaining([{ code: "BED", status: "YES" }]),
+    utilityCharges: expect.arrayContaining([{ kind: "ELECTRICITY", mode: "INCLUDED" }]),
+    feeItems: [{ index: expect.any(Number), kind: "MANAGEMENT", mode: "NONE", required: true }],
+  });
+  expect(details).not.toHaveProperty("floorFrom");
   expect(JSON.stringify(publicListing)).not.toContain(fixture.draft.address.addressLine);
   expect(JSON.stringify(publicListing)).not.toContain("synthetic-fixture");
   await http.get(publicListing.images[0].thumbnailPath).expect("Content-Type", /image\/webp/).expect(200);

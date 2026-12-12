@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readFile } from "node:fs/promises";
 import sharp, { type Metadata } from "sharp";
 import { z } from "zod";
-import { publicListingSchema } from "../src/modules/listings/public-listing.schema.js";
+import { publicListingDetailSchema } from "../src/modules/listings/public-listing.schema.js";
 import { publicSearchResponseSchema } from "../src/modules/listings/public-search.schema.js";
 import { provisionalImageProfile } from "../src/modules/media/image-profile.js";
 import { stagingAccessUsername } from "../src/web/staging-access.js";
@@ -16,7 +16,7 @@ const namedRegionSchema = z.object({ code: z.string().trim().min(1), name: z.str
 const cityCatalogueSchema = namedRegionSchema.extend({ districts: z.array(namedRegionSchema) });
 const regionSchema = cityCatalogueSchema.extend({ publicationPolicy: z.enum(["UNKNOWN", "NOT_OPEN", "OPEN", "STOP_NEW"]) });
 const regionsSchema = z.object({ data: z.object({ regions: z.array(regionSchema) }) });
-const publicDetailSchema = z.object({ data: z.object({ listing: publicListingSchema }).strict() }).strict();
+const publicDetailSchema = z.object({ data: z.object({ listing: publicListingDetailSchema }).strict() }).strict();
 const contactModes = z.enum(["phone", "line", "both"]);
 type Arguments = { origin: string; publicId?: string; contact?: z.infer<typeof contactModes> };
 type Check = { step: string; requestId?: string };
@@ -129,6 +129,7 @@ export async function checkStagingListing(args: string[]) {
   }
 
   const listing = await currentDetail("PUBLIC_DETAIL");
+  const { details: _details, ...listingSummary } = listing;
   const expectedPhone = contact === "phone" || contact === "both";
   const expectedLine = contact === "line" || contact === "both";
   if (Boolean(listing.contactPhone) !== expectedPhone || Boolean(listing.contactLine) !== expectedLine)
@@ -150,7 +151,7 @@ export async function checkStagingListing(args: string[]) {
     if (!parsed.success) fail(step, "PUBLIC_SEARCH_CONTRACT_MISMATCH", response);
     const { items, nextCursor } = parsed.data.data;
     const match = items.find(item => item.publicId === publicId);
-    if (match && !isDeepStrictEqual(match, listing)) fail(step, "SEARCH_AND_DETAIL_DISAGREE", response);
+    if (match && !isDeepStrictEqual(match, listingSummary)) fail(step, "SEARCH_AND_DETAIL_DISAGREE", response);
     found = match !== undefined;
     if (!nextCursor || nextCursor === filters.get("cursor")) break;
     filters.set("cursor", nextCursor);

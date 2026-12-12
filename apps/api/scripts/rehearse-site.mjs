@@ -9,7 +9,7 @@ import { createStagingPublicationFixture } from "../tests/helpers/staging-public
 
 // Optional QA tool. This is never imported by the deployable application.
 const { chromium } = createRequire(import.meta.url)("playwright");
-const fixture = await createStagingPublicationFixture();
+const fixture = await createStagingPublicationFixture({ photoCount: 7 });
 const mapSource = { authority: "isolated-browser-review", revision: "synthetic-v1" };
 let browser;
 let app;
@@ -122,9 +122,11 @@ try {
   await publisher.locator(`${action("step")}[data-step="3"]`).click();
   await publisher.locator("[data-pub-rights]").check();
   await publisher.locator("[data-pub-upload]").setInputFiles(fixture.images.map((buffer, index) => ({ name: `synthetic-${index}.png`, mimeType: "image/png", buffer })));
-  await publisher.waitForFunction(selector => document.querySelectorAll(selector).length === 3, action("remove-image"));
+  await publisher.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length === count,
+    { selector: action("remove-image"), count: fixture.images.length });
   await publisher.locator(action("cover")).first().click();
-  await publisher.waitForFunction(selector => document.querySelectorAll(selector).length === 2, action("cover"));
+  await publisher.waitForFunction(({ selector, count }) => document.querySelectorAll(selector).length === count,
+    { selector: action("cover"), count: fixture.images.length - 1 });
   await publisher.locator(`.pui-steps ${action("step")}[data-step="4"]`).click();
   const preview = async () => {
     const [response] = await Promise.all([
@@ -339,13 +341,34 @@ try {
   await renter.waitForFunction(() => document.querySelector('.r-photo-main img')?.naturalWidth > 0);
   const publicImagePath = await renter.locator('.r-photo-main img').getAttribute('src');
   assert.ok(publicImagePath);
+  assert.equal(await renter.locator('.r-photo-grid .r-photo-open').count(), 3);
   await renter.getByRole('button', { name: '開啟第1張房源照片' }).click();
   await renter.getByTestId('photo-dialog').waitFor();
-  await renter.waitForFunction(() => document.querySelector('[data-photo-large]')?.naturalWidth > 0);
+  const viewedPhotos = new Set();
+  for (let index = 0; index < fixture.images.length; index++) {
+    if (index > 0) await renter.getByRole('button', { name: '下一張', exact: true }).click();
+    await renter.waitForFunction(position => {
+      const image = document.querySelector('[data-photo-large]');
+      return document.querySelector('[data-photo-position]')?.textContent === position && image?.complete && image.naturalWidth > 0;
+    }, `${index + 1}／${fixture.images.length}`);
+    viewedPhotos.add(await renter.locator('[data-photo-large]').getAttribute('src'));
+  }
+  assert.equal(viewedPhotos.size, fixture.images.length);
   await renter.keyboard.press('Escape');
+  const about = renter.locator('#r-listing-about');
+  await about.getByText('8.5 坪（室內實際使用）', { exact: true }).waitFor();
+  await about.getByText('4 層', { exact: true }).waitFor();
+  await about.getByText('1 個月', { exact: true }).waitFor();
+  await about.getByText('不可以', { exact: true }).waitFor();
+  await about.getByText('床', { exact: true }).waitFor();
+  const fees = renter.locator('#r-listing-fees');
+  await fees.getByText('水電、瓦斯與網路', { exact: true }).waitFor();
+  await fees.getByText('含在租金內', { exact: true }).first().waitFor();
   assert.ok((await renter.locator("body").innerText()).includes("10,001"));
-  assert.ok(!(await renter.content()).includes(fixture.draft.address.addressLine));
-  assert.ok(!(await renter.content()).includes(fixture.draft.contactLine));
+  const detailHtml = await renter.content();
+  assert.ok(!detailHtml.includes(fixture.draft.address.addressLine));
+  assert.ok(!detailHtml.includes(fixture.draft.address.roomNumber));
+  assert.ok(!detailHtml.includes(fixture.draft.contactLine));
   assert.ok(await renter.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await renter.getByTestId("contact-open").click();
   await renter.getByTestId("contact-dialog").getByText(fixture.draft.contactPhone, { exact: true }).waitFor();
