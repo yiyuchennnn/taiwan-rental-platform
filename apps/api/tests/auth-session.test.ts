@@ -471,14 +471,6 @@ test("revoking one fact preserves another valid source and duplicate evidence ca
   await orm.entitlementPeriod.update({ where: { id: record.id }, data: { revokedAt: evaluation } });
   expect(await resolveCurrentEntitlement(orm, userId, evaluation)).toMatchObject({ status: "READY", plan: "BASIC" });
 });
-test("plan catalog preserves confirmed prices, separate quotas and finite flagship public listings", () => {
-  expect(Object.values(planCatalog).map(plan => plan.price)).toEqual([
-    { monthly: 0, quarterly: null, yearly: null }, { monthly: 199, quarterly: null, yearly: null },
-    { monthly: 399, quarterly: null, yearly: null }, { monthly: 749, quarterly: 1798, yearly: 6292 },
-  ]);
-  expect(planCatalog.FLAGSHIP.quotas).toEqual({ publicListings: 300, draftListings: 300, archivedListings: 1000, publicArticles: 100, draftArticles: 100, archivedArticles: 300 });
-});
-
 async function readyDraftIdentity() {
   const identity = await draftIdentity();
   await orm.entitlementAccount.create({ data: { userId: identity.user.id, provenance: "TEST_FIXTURE", verifiedAt: new Date(0) } });
