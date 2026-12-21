@@ -6,7 +6,6 @@ import { z } from "zod";
 import { publicListingDetailSchema } from "../src/modules/listings/public-listing.schema.js";
 import { publicSearchResponseSchema } from "../src/modules/listings/public-search.schema.js";
 import { provisionalImageProfile } from "../src/modules/media/image-profile.js";
-import { stagingAccessUsername } from "../src/web/staging-access.js";
 
 const readinessSchema = z.object({ data: z.object({
   database: z.literal("READY"), schema: z.literal("READY"),
@@ -18,18 +17,32 @@ const regionSchema = cityCatalogueSchema.extend({ publicationPolicy: z.enum(["UN
 const regionsSchema = z.object({ data: z.object({ regions: z.array(regionSchema) }) });
 const publicDetailSchema = z.object({ data: z.object({ listing: publicListingDetailSchema }).strict() }).strict();
 const contactModes = z.enum(["phone", "line", "both"]);
+const diagnosticErrorSchema = z.object({ error: z.object({ code: z.enum([
+  "STAGING_ACCESS_REQUIRED", "DEPENDENCIES_UNAVAILABLE", "PUBLICATION_EVIDENCE_UNAVAILABLE",
+  "PUBLIC_PROJECTION_INVALID", "PUBLIC_SEARCH_RETRY_REQUIRED", "REGION_POLICY_UNAVAILABLE", "INTERNAL_SERVER_ERROR",
+]) }) });
+const healthSchema = z.object({ status: z.literal("ok"), service: z.literal("taiwan-rental-api") });
+const unavailableStatus = new Set([502, 503, 504]);
 type Arguments = { origin: string; publicId?: string; contact?: z.infer<typeof contactModes> };
 type Check = { step: string; requestId?: string };
-type Failure = Check & { reason: string; status?: number };
+type Probe = Check & { status?: number; reason?: string; errorCode?: string; appRunning?: boolean; publicationAvailable?: boolean };
+type Failure = Check & { reason: string; status?: number; diagnostics?: Probe[] };
 
 class StagingCheckError extends Error {
   constructor(readonly details: Failure) { super(details.reason); }
 }
 
+function responseRequestId(response?: Response) {
+  const parsed = z.uuid().safeParse(response?.headers.get("x-request-id"));
+  return parsed.success ? parsed.data : undefined;
+}
+
+function responseType(response: Response) {
+  return response.headers.get("content-type")?.toLowerCase().split(";", 1)[0];
+}
+
 function fail(step: string, reason: string, response?: Response): never {
-  const requestId = z.uuid().safeParse(response?.headers.get("x-request-id"));
-  throw new StagingCheckError({ step, reason, status: response?.status,
-    requestId: requestId.success ? requestId.data : undefined });
+  throw new StagingCheckError({ step, reason, status: response?.status, requestId: responseRequestId(response) });
 }
 
 function parseArguments(values: string[]): Arguments {
@@ -67,27 +80,57 @@ async function summarizeRegions(regions: z.infer<typeof regionSchema>[]) {
 }
 
 /** Read-only guest checks. The application must already be isolated and the operator must have permission to view the case. */
-export async function checkStagingListing(args: string[]) {
+export async function checkStagingListing(args: string[], stagingPassword = process.env.XINAN_STAGING_CHECK_PASSWORD) {
   const { origin, publicId, contact } = parseArguments(args);
   const checks: Check[] = [];
-  const stagingPassword = process.env.XINAN_STAGING_CHECK_PASSWORD;
-  const headers = stagingPassword ? {
-    Authorization: `Basic ${Buffer.from(`${stagingAccessUsername}:${stagingPassword}`).toString("base64")}`,
-  } : undefined;
-  async function get(step: string, path: string, expectedType: string | string[], noStore = true) {
+  const headers = stagingPassword ? { "X-Staging-Access": stagingPassword } : undefined;
+  async function request(step: string, path: string, gated = true) {
     const url = new URL(path, origin);
     if (url.origin !== origin) fail(step, "ORIGIN_MISMATCH");
-    let response: Response;
-    try { response = await fetch(url, { method: "GET", headers, redirect: "manual", signal: AbortSignal.timeout(15_000) }); }
+    try {
+      return await fetch(url, { method: "GET", headers: gated ? headers : undefined,
+        redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    }
     catch { fail(step, "CONNECTION_UNAVAILABLE"); }
-    if (response.status !== 200) fail(step, "UNEXPECTED_HTTP_STATUS", response);
-    const contentType = response.headers.get("content-type")?.toLowerCase().split(";", 1)[0];
+  }
+
+  async function get(step: string, path: string, expectedType: string | string[], noStore = true) {
+    const response = await request(step, path);
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      fail(step, "UNEXPECTED_HTTP_STATUS", response);
+    }
+    const contentType = responseType(response);
     if (!contentType || ![expectedType].flat().includes(contentType)) fail(step, "UNEXPECTED_CONTENT_TYPE", response);
     if (noStore && !response.headers.get("cache-control")?.toLowerCase().split(/\s*,\s*/).includes("no-store"))
       fail(step, "NO_STORE_REQUIRED", response);
-    const requestId = z.uuid().safeParse(response.headers.get("x-request-id"));
-    checks.push({ step, ...(requestId.success ? { requestId: requestId.data } : {}) });
+    const requestId = responseRequestId(response);
+    checks.push({ step, ...(requestId ? { requestId } : {}) });
     return response;
+  }
+
+  async function diagnosticProbe(step: string, path: string, gated: boolean): Promise<Probe> {
+    let response: Response;
+    try { response = await request(step, path, gated); }
+    catch { return { step, reason: "CONNECTION_UNAVAILABLE" }; }
+
+    const result: Probe = { step, status: response.status, requestId: responseRequestId(response) };
+    const inspectSuccess = step === "API_HEALTH" || step === "API_READINESS";
+    if (responseType(response) !== "application/json" || (response.ok && !inspectSuccess)) {
+      await response.body?.cancel().catch(() => {});
+      return result;
+    }
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { return { ...result, reason: "INVALID_JSON" }; }
+    if (!response.ok) {
+      const parsed = diagnosticErrorSchema.safeParse(payload);
+      return parsed.success ? { ...result, errorCode: parsed.data.error.code } : result;
+    }
+    if (step === "API_HEALTH") return { ...result, appRunning: healthSchema.safeParse(payload).success };
+    const ready = readinessSchema.safeParse(payload);
+    return ready.success ? { ...result, publicationAvailable: ready.data.data.capabilities.publication }
+      : { ...result, reason: "READINESS_CONTRACT_MISMATCH" };
   }
 
   async function json(step: string, response: Response) {
@@ -100,7 +143,18 @@ export async function checkStagingListing(args: string[]) {
       fail(step, "STAGING_MARKER_MISSING", response);
   }
 
-  const home = await get("STAGING_HOME", "/", "text/html");
+  let home: Response;
+  try { home = await get("STAGING_HOME", "/", "text/html"); }
+  catch (error) {
+    if (!(error instanceof StagingCheckError) || !unavailableStatus.has(error.details.status ?? 0)) throw error;
+    const diagnostics = await Promise.all([
+      diagnosticProbe("API_HEALTH", "/api/v1/health", false),
+      diagnosticProbe("API_READINESS", "/api/v1/readiness", true),
+      diagnosticProbe("REGION_CATALOGUE", "/web/regions", true),
+      diagnosticProbe("HOME_PUBLIC_SEARCH", "/api/v1/listings?limit=6", true),
+    ]);
+    throw new StagingCheckError({ ...error.details, diagnostics });
+  }
   stageShell("STAGING_HOME", await home.text(), home);
   const publisher = await get("PUBLISHER_SHELL", "/publisher", "text/html");
   const publisherHtml = await publisher.text();
@@ -158,8 +212,18 @@ export async function checkStagingListing(args: string[]) {
   }
   if (!found) fail("FILTERED_SEARCH", "LISTING_REVISION_NOT_FOUND_WITHIN_CHECK_WINDOW");
 
-  const view = await get("RENTER_LISTING_SHELL", `/listings/${publicId}`, "text/html");
-  stageShell("RENTER_LISTING_SHELL", await view.text(), view);
+  const viewStep = "RENTER_LISTING_SHELL";
+  const view = await get(viewStep, `/listings/${publicId}`, "text/html");
+  const viewHtml = await view.text();
+  stageShell(viewStep, viewHtml, view);
+  const expectedGallery = [...listing.images]
+    .sort((first, second) => Number(second.isCover) - Number(first.isCover))
+    .map(image => image.displayPath);
+  const renderedGallery = Array.from(viewHtml.matchAll(/ data-photo-src="([^"]+)"/g), match => match[1]);
+  if (!viewHtml.includes('data-testid="photo-dialog"') || !isDeepStrictEqual(renderedGallery, expectedGallery))
+    fail(viewStep, "RENTER_GALLERY_MISMATCH", view);
+  if (typeof listing.details.areaPings === "number" && !viewHtml.includes("<dt>面積</dt>"))
+    fail(viewStep, "RENTER_AREA_MISSING", view);
   for (const image of listing.images) {
     for (const [variant, path, maxEdge] of [["display", image.displayPath, provisionalImageProfile.displayMaxEdge],
       ["thumbnail", image.thumbnailPath, provisionalImageProfile.thumbnailMaxEdge]] as const) {
@@ -191,8 +255,7 @@ export async function checkStagingListing(args: string[]) {
     }
   }
   const refreshed = await currentDetail("PUBLIC_DETAIL_RECHECK");
-  if (refreshed.revision !== listing.revision || refreshed.contactPhone !== listing.contactPhone ||
-      refreshed.contactLine !== listing.contactLine || refreshed.contactName !== listing.contactName)
+  if (!isDeepStrictEqual(refreshed, listing))
     fail("PUBLIC_DETAIL_RECHECK", "LISTING_OR_CONTACT_CHANGED_DURING_CHECK");
 
   return { scope: "STAGING_PUBLIC_READBACK", checks, capabilities, regionCatalogue, revision: listing.revision,

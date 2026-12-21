@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { once } from "node:events";
+import { checkStagingListing } from "./check-staging-listing.ts";
 import { createStagingPublicationFixture } from "../tests/helpers/staging-publication.ts";
 
 // Optional QA tool. This is never imported by the deployable application.
@@ -237,6 +238,9 @@ try {
   await publisher.locator(action("publish")).click();
   await publisher.getByText("後端已確認發布成功。", { exact: true }).waitFor();
   const publicListing = await fixture.db.listing.findUniqueOrThrow({ where: { id: listing.id } });
+  const readback = await checkStagingListing([origin, publicListing.publicId, "phone"], stagingAccessPassword);
+  assert.equal(readback.scope, "STAGING_PUBLIC_READBACK");
+  assert.equal(readback.images, fixture.images.length);
   await fixture.db.publicMapRelease.create({ data: { ...mapSource, approvedAt: new Date() } });
   const reviewedArea = await fixture.db.publicMapArea.create({ data: {
     authority: mapSource.authority, sourceRevision: mapSource.revision,
@@ -339,8 +343,6 @@ try {
   await renter.getByTestId("listing-detail").waitFor();
   assert.match(await renter.getByRole('link', { name: /回到找房/ }).getAttribute('href'), /rentMax=20001/);
   await renter.waitForFunction(() => document.querySelector('.r-photo-main img')?.naturalWidth > 0);
-  const publicImagePath = await renter.locator('.r-photo-main img').getAttribute('src');
-  assert.ok(publicImagePath);
   assert.equal(await renter.locator('.r-photo-grid .r-photo-open').count(), 3);
   await renter.getByRole('button', { name: '開啟第1張房源照片' }).click();
   await renter.getByTestId('photo-dialog').waitFor();
@@ -354,6 +356,13 @@ try {
     viewedPhotos.add(await renter.locator('[data-photo-large]').getAttribute('src'));
   }
   assert.equal(viewedPhotos.size, fixture.images.length);
+  const publicDetailUrl = `${origin}/api/v1/listings/${publicListing.publicId}`;
+  const visibleDetail = await renter.request.get(publicDetailUrl, { headers: stagingHeaders });
+  assert.equal(visibleDetail.status(), 200);
+  const { images } = (await visibleDetail.json()).data.listing;
+  assert.deepEqual(new Set(images.map(image => image.displayPath)), viewedPhotos);
+  const publicImagePaths = images.flatMap(image => [image.displayPath, image.thumbnailPath]);
+  assert.equal(new Set(publicImagePaths).size, fixture.images.length * 2);
   await renter.keyboard.press('Escape');
   const about = renter.locator('#r-listing-about');
   await about.getByText('8.5 坪（室內實際使用）', { exact: true }).waitFor();
@@ -393,7 +402,11 @@ try {
   await publisher.getByRole("button", { name: "下架至封存", exact: true }).click();
   await publisher.getByText("狀態已更新為已封存。", { exact: true }).waitFor();
   assert.equal((await renter.reload()).status(), 404);
-  assert.equal((await renter.request.get(new URL(publicImagePath, origin).href, { headers: stagingHeaders })).status(), 404);
+  assert.equal((await renter.request.get(publicDetailUrl, { headers: stagingHeaders })).status(), 404);
+  for (const path of publicImagePaths) {
+    const response = await renter.request.get(new URL(path, origin).href, { headers: stagingHeaders });
+    assert.equal(response.status(), 404, path);
+  }
   const archivedSearch = await renter.request.get(`${origin}/api/v1/listings`, {
     headers: stagingHeaders, params: { cityCode: address.cityCode },
   });

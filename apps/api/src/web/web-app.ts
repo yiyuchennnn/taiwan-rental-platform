@@ -14,6 +14,7 @@ import { DraftError } from "../modules/listings/draft.service.js";
 import { createWebSession } from "./web-session.js";
 import { createStagingReviewRouter } from "./staging-review.routes.js";
 import { createStagingReviewService, type StagingReviewConfig } from "../modules/listings/staging-review.service.js";
+import { reportUnavailableRequest, type RequestFailurePhase, type RequestFailureReporter } from "../lib/request-diagnostics.js";
 
 export interface WebOptions {
   origin: string;
@@ -53,6 +54,7 @@ export function attachWeb(
   cursorSecret?: Buffer,
   mapSource?: PublicMapSourceSelection,
   articleRelease?: ArticleReleaseSource,
+  reportRequestFailure?: RequestFailureReporter,
 ) {
   const { origin, staging = false } = options;
   if (options.stagingReview && (!staging || !options.stagingAccessPassword)) {
@@ -98,6 +100,7 @@ export function attachWeb(
   });
 
   type Route = "home" | "search" | "detail" | "map";
+  const publicDataPhases = { home: "public_search", search: "public_search", detail: "listing_lookup", map: "public_map" } as const;
   const formQuery = (req: Request) => Object.fromEntries(Object.entries(req.query).filter(([name, value]) =>
     value !== "" || !["q", "cityCode", "districtCode", "rentMin", "rentMax", "rentalType", "buildingType"].includes(name),
   ));
@@ -106,12 +109,18 @@ export function attachWeb(
     const { renderRenterPage } = await import(pathToFileURL(renderPath).href);
     const url = new URL(req.originalUrl, origin);
     const input: Record<string, unknown> = { route, url };
+    let phase: RequestFailurePhase = "region_lookup";
+    let code = "SITE_DATA_UNAVAILABLE";
     try {
       input.regions = await regions();
+      phase = publicDataPhases[route];
       if (route === "home") input.searchData = await search.search({ limit: "6" });
       if (route === "search") input.searchData = await search.search(formQuery(req));
       if (route === "map") {
-        if (!mapSource) res.status(503);
+        if (!mapSource) {
+          code = "PUBLIC_MAP_UNAVAILABLE";
+          res.status(503);
+        }
         else {
           const query = formQuery(req);
           // Search pagination and sort are not supported by a geographic query.
@@ -132,9 +141,13 @@ export function attachWeb(
         : error instanceof ZodError ? { status: 400, code: "VALIDATION_ERROR", message: "搜尋條件格式不正確" }
           : { status: 503, code: "SITE_DATA_UNAVAILABLE", message: "房源資料暫時無法取得，請稍後再試" };
       input.error = failure;
+      code = failure.code;
       res.status(failure.status);
     }
     const page = renderRenterPage(input) as { title: string; body: string };
+    if (res.statusCode === 503) {
+      reportUnavailableRequest(reportRequestFailure, res, { operation: `renter_${route}`, phase, code });
+    }
     res.type("html").send(html(page.title, page.body, "renter"));
   };
   app.get(["/articles", "/articles/:publicId"], async (req, res) => {

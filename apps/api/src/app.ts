@@ -21,4 +21,5 @@ if (stagingReview && (!staging || !webOrigin || !stagingAccessPassword)) {
 export const app = createApp(prisma, configuredMedia(), undefined, {
   searchCursorSecret: searchCursorSecret === undefined ? undefined : Buffer.from(searchCursorSecret, "utf8"),
   web: webOrigin ? { origin: webOrigin, staging, stagingAccessPassword, stagingReview } : undefined,
+  reportRequestFailure: diagnostic => console.warn(JSON.stringify(diagnostic)),
 });

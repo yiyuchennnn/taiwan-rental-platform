@@ -19,6 +19,7 @@ import type { MediaDependencies } from "./modules/media/draft-media.service.js";
 import { attachWeb, type WebOptions } from "./web/web-app.js";
 import { requireStagingAccess } from "./web/staging-access.js";
 import type { PublicMapSourceSelection } from "./modules/listings/public-map.schema.js";
+import { reportUnavailableRequest, type RequestFailureReporter } from "./lib/request-diagnostics.js";
 
 /** One composition shared by runtime and integration tests; no database singleton here. */
 export function createApp(db: PrismaClient, media?: MediaDependencies, evidence?: PublicationEvidenceReader,
@@ -29,6 +30,7 @@ export function createApp(db: PrismaClient, media?: MediaDependencies, evidence?
     stagingPublicationSafety?: PublicationSafetyReader;
     publicMapSource?: PublicMapSourceSelection;
     articleRelease?: ArticleReleaseSource;
+    reportRequestFailure?: RequestFailureReporter;
   } = {}) {
   const web = options.web;
   const reviewCase = web?.stagingReview;
@@ -58,7 +60,8 @@ export function createApp(db: PrismaClient, media?: MediaDependencies, evidence?
   }
   app.use(cors({ origin: "http://localhost:5173" })); // Development origin; production deployment is not configured.
   app.use(express.json({ limit: "1mb" }));
-  if (options.web) attachWeb(app, db, options.web, publicationEvidence, options.searchCursorSecret, options.publicMapSource, options.articleRelease);
+  if (options.web) attachWeb(app, db, options.web, publicationEvidence, options.searchCursorSecret,
+    options.publicMapSource, options.articleRelease, options.reportRequestFailure);
   app.get("/api/v1/health", (_req, res) => {
     res.status(200).json({ status: "ok", service: "taiwan-rental-api", timestamp: new Date().toISOString() });
   });
@@ -85,7 +88,11 @@ export function createApp(db: PrismaClient, media?: MediaDependencies, evidence?
       }
       const publication = Boolean(caseSafety && reviewCase && Date.parse(reviewCase.expiresAt) > Date.now());
       res.json({data:{database:"READY",schema:"READY",capabilities:{draftCommands:true,imageUpload:Boolean(media?.authorizeCapacity),publication}}});
-    } catch { res.status(503).json({error:{code:"DEPENDENCIES_UNAVAILABLE",message:"必要資料庫或資料結構尚未就緒"}}); }
+    } catch {
+      const code = "DEPENDENCIES_UNAVAILABLE";
+      reportUnavailableRequest(options.reportRequestFailure, res, { operation: "readiness", phase: "database_schema", code });
+      res.status(503).json({ error: { code, message: "必要資料庫或資料結構尚未就緒" } });
+    }
   });
   app.use("/api/v1/listings", createPublicSearchRouter(db, publicationEvidence, options.searchCursorSecret, options.publicMapSource));
   app.use("/api/v1/listings", createPublicListingRouter(db,media,publicationEvidence));

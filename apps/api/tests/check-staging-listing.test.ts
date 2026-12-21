@@ -7,6 +7,44 @@ import { createApp } from "../src/app-factory.js";
 import { ensureStagingAdministrativeData } from "../src/lib/administrative-data.js";
 import { isolatedDatabase } from "./helpers/isolated-database.js";
 
+test("staging homepage unavailability probes the failing service without exposing raw responses", async () => {
+  const origin = "https://staging.example.invalid";
+  const password = "synthetic-staging-gate";
+  const requestId = "4cee290e-e5f7-485d-b6c4-a7ffcfe98ba7";
+  const fetchProbe = vi.fn(async (input: URL, init: RequestInit) => {
+    expect(input.origin).toBe(origin);
+    expect(init.method).toBe("GET");
+    expect(init.redirect).toBe("manual");
+    if (input.pathname === "/api/v1/health") {
+      expect(init.headers).toBeUndefined();
+      return Response.json({ status: "ok", service: "taiwan-rental-api" });
+    }
+    expect(init.headers).toEqual({ "X-Staging-Access": password });
+    if (input.pathname === "/") return new Response("private homepage marker", { status: 503, headers: { "x-request-id": requestId } });
+    if (input.pathname === "/api/v1/readiness") return Response.json({ data: { database: "READY", schema: "READY",
+      capabilities: { draftCommands: true, imageUpload: true, publication: false } } });
+    if (input.pathname === "/web/regions") return Response.json({ data: { regions: [] } });
+    expect(input.pathname).toBe("/api/v1/listings");
+    expect(input.search).toBe("?limit=6");
+    return Response.json({ error: { code: "PUBLICATION_EVIDENCE_UNAVAILABLE", message: "private evidence marker" } },
+      { status: 503, headers: { "x-request-id": requestId } });
+  });
+  vi.stubGlobal("fetch", fetchProbe);
+  try {
+    const failure = await checkStagingListing([origin], password).catch(error => error.details);
+    expect(failure).toMatchObject({ step: "STAGING_HOME", status: 503, requestId, diagnostics: [
+      { step: "API_HEALTH", status: 200, appRunning: true },
+      { step: "API_READINESS", status: 200, publicationAvailable: false },
+      { step: "REGION_CATALOGUE", status: 200 },
+      { step: "HOME_PUBLIC_SEARCH", status: 503, errorCode: "PUBLICATION_EVIDENCE_UNAVAILABLE", requestId },
+    ] });
+    expect(JSON.stringify(failure)).not.toMatch(/private .* marker|synthetic-staging-gate/);
+    expect(fetchProbe).toHaveBeenCalledTimes(5);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("staging preflight reports Taiwan catalogue coverage independently of open-city policy", async () => {
   const fixture = await isolatedDatabase();
   const server = createServer();
